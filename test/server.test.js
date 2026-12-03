@@ -8,7 +8,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createApp, resolveModelPath, parseTrustProxy, loadConfig, MAX_MODELS } from '../server.js';
+import { createApp, resolveModelPath, parseTrustProxy, loadConfig, createSessionAuth, safeNextPath, MAX_MODELS, SESSION_COOKIE, LOGIN_ATTEMPTS } from '../server.js';
 
 const UNICODE_NAME = 'Küçük Küp (köşe) [v2].usdz';
 const ZEBRA_BYTES = 'PK\x03\x04zebra-archive-bytes'; // starts with a zip local-file header
@@ -201,6 +201,11 @@ describe('configuration', () => {
     assert.equal(cfg.dataDir, path.resolve('/srv/models'));
     assert.equal(cfg.rateLimitPerMinute, 600);
     assert.equal(cfg.trustProxy, false);
+    assert.equal(cfg.password, '', 'no password unless APP_PASSWORD is set');
+    assert.equal(cfg.sessionDays, 30);
+    assert.equal(loadConfig({ APP_PASSWORD: 's3cret pass', SESSION_DAYS: '7' }).password, 's3cret pass');
+    assert.equal(loadConfig({ SESSION_DAYS: '7' }).sessionDays, 7);
+    assert.throws(() => loadConfig({ SESSION_DAYS: '0' }), /Invalid SESSION_DAYS/);
     assert.throws(() => loadConfig({ PORT: 'abc' }), /Invalid PORT/);
     assert.throws(() => loadConfig({ PORT: '70000' }), /Invalid PORT/);
     assert.throws(() => loadConfig({ RATE_LIMIT_PER_MINUTE: '-1' }), /Invalid RATE_LIMIT_PER_MINUTE/);
@@ -363,6 +368,200 @@ describe('rate limiting', () => {
   });
   it('never throttles the health probe', async () => {
     for (let i = 0; i < 5; i++) assert.equal((await fetch(`${base}/api/health`)).status, 200);
+  });
+});
+
+describe('session tokens', () => {
+  const auth = createSessionAuth('correct horse', 60_000);
+  it('accepts its own tokens until they expire', () => {
+    const now = Date.now();
+    const token = auth.issue(now);
+    assert.equal(auth.verify(token, now), true);
+    assert.equal(auth.verify(token, now + 59_000), true);
+    assert.equal(auth.verify(token, now + 61_000), false, 'expired');
+  });
+  it('rejects forged, tampered and foreign tokens', () => {
+    const token = auth.issue();
+    const [expires, mac] = token.split('.');
+    const later = (parseInt(expires, 36) + 1e9).toString(36);
+    for (const bad of [undefined, '', 'x', `${later}.${mac}`, `${expires}.${'A'.repeat(43)}`, `${token}.x`, token.toUpperCase()]) {
+      assert.equal(auth.verify(bad), false, `should reject ${JSON.stringify(bad)}`);
+    }
+    assert.equal(createSessionAuth('another password', 60_000).verify(token), false, 'changing the password signs everyone out');
+  });
+  it('compares passwords exactly', () => {
+    assert.equal(auth.checkPassword('correct horse'), true);
+    for (const bad of ['correct horse ', 'Correct horse', '', undefined, ['correct horse']]) assert.equal(auth.checkPassword(bad), false);
+  });
+});
+
+describe('safeNextPath()', () => {
+  it('keeps local paths with their query', () => {
+    assert.equal(safeNextPath('/'), '/');
+    assert.equal(safeNextPath('/?model=K%C3%BC%C3%A7%C3%BCk.usdz'), '/?model=K%C3%BC%C3%A7%C3%BCk.usdz');
+  });
+  it('turns anything that could leave the site (or loop) into "/"', () => {
+    for (const bad of ['//evil.example', '/\\evil.example', 'https://evil.example/', 'evil', '/a\\b', '/a b', '/\nx', '/login', '/logout?x', '/LOGIN', undefined, ['/x'], `/${'a'.repeat(3000)}`]) {
+      assert.equal(safeNextPath(bad), '/', `should reject ${JSON.stringify(bad)}`);
+    }
+  });
+});
+
+describe('password protection', () => {
+  const PASSWORD = 'correct horse battery';
+  let dir, server, base, cookie;
+
+  const login = (password, next = '/', headers = {}) =>
+    fetch(`${base}/login`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
+      body: new URLSearchParams({ next, password }),
+    });
+
+  before(async () => {
+    dir = await makeFixture();
+    const dist = path.join(dir, 'dist');
+    await fsp.mkdir(path.join(dist, 'assets'), { recursive: true });
+    await fsp.writeFile(path.join(dist, 'index.html'), '<!doctype html><title>app</title>');
+    await fsp.writeFile(path.join(dist, 'assets', 'app.js'), 'console.log(1)');
+    ({ server, base } = await listen(createApp({ dataDir: dir, distDir: dist, rateLimitPerMinute: 0, password: PASSWORD, trustProxy: 'loopback' })));
+  });
+  after(async () => {
+    await new Promise((r) => server.close(r));
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('sends pages to the sign-in form, remembering where the visitor was going', async () => {
+    let res = await fetch(`${base}/`, { redirect: 'manual' });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), '/login');
+    res = await fetch(`${base}/?model=apple.usda`, { redirect: 'manual' });
+    assert.equal(res.headers.get('location'), `/login?next=${encodeURIComponent('/?model=apple.usda')}`);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal((await fetch(`${base}/assets/app.js`, { redirect: 'manual' })).status, 302);
+  });
+
+  it('answers API and model requests with a JSON 401', async () => {
+    for (const p of ['/api/models', '/models/apple.usda', '/API/models', '/models']) {
+      const res = await fetch(base + p, { redirect: 'manual' });
+      assert.equal(res.status, 401, p);
+      assert.deepEqual(await res.json(), { error: 'Authentication required' }, p);
+    }
+  });
+
+  it('keeps the health probe open for container healthchecks', async () => {
+    assert.equal((await fetch(`${base}/api/health`)).status, 200);
+  });
+
+  it('serves a script-free sign-in page under its own strict CSP', async () => {
+    const res = await fetch(`${base}/login?next=${encodeURIComponent('/?model=a"><b>.usdz')}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const csp = res.headers.get('content-security-policy');
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /form-action 'self'/);
+    assert.match(csp, /style-src 'sha256-[A-Za-z0-9+/]+=*'/);
+    assert.ok(!csp.includes('unsafe-inline') && !csp.includes('script-src'), 'no script allowed at all');
+    const html = await res.text();
+    assert.match(html, /<form method="post" action="\/login">/);
+    assert.ok(!html.includes('<script'), 'no script');
+    assert.ok(!html.includes('"><b>'), 'the next path is HTML-escaped');
+  });
+
+  it('refuses a wrong password without setting a cookie', async () => {
+    const res = await login('wrong password');
+    assert.equal(res.status, 401);
+    assert.deepEqual(res.headers.getSetCookie(), []);
+    assert.match(await res.text(), /Wrong password/);
+    assert.equal((await login('')).status, 401);
+    const noBody = await fetch(`${base}/login`, { method: 'POST', redirect: 'manual' });
+    assert.equal(noBody.status, 401);
+  });
+
+  it('signs in with the right password and returns to the original page', async () => {
+    const res = await login(PASSWORD, '/?model=apple.usda');
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get('location'), '/?model=apple.usda');
+    const [setCookie] = res.headers.getSetCookie();
+    assert.match(setCookie, new RegExp(`^${SESSION_COOKIE}=[0-9a-z]+\\.[\\w-]+;`));
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, /SameSite=Lax/);
+    assert.match(setCookie, /Path=\//);
+    assert.match(setCookie, new RegExp(`Max-Age=${30 * 24 * 3600}`));
+    assert.doesNotMatch(setCookie, /Secure/, 'plain HTTP: no Secure flag, or the browser would drop it');
+    cookie = setCookie.split(';')[0];
+  });
+
+  it('marks the cookie Secure when the (trusted) proxy terminated HTTPS', async () => {
+    const res = await login(PASSWORD, '/', { 'X-Forwarded-Proto': 'https' });
+    assert.match(res.headers.getSetCookie()[0], /; Secure/);
+  });
+
+  it('never redirects off-site after signing in', async () => {
+    for (const next of ['//evil.example/', 'https://evil.example/', '/\\evil.example']) {
+      const res = await login(PASSWORD, next);
+      assert.equal(res.headers.get('location'), '/', next);
+    }
+  });
+
+  it('lets a signed-in client use the app, API and models (privately cached)', async () => {
+    const headers = { Cookie: cookie };
+    const page = await fetch(`${base}/`, { headers });
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /<title>app<\/title>/);
+    const asset = await fetch(`${base}/assets/app.js`, { headers });
+    assert.equal(asset.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+    const list = await fetch(`${base}/api/models`, { headers });
+    assert.equal(list.status, 200);
+    assert.ok((await list.json()).count > 0);
+    const model = await fetch(`${base}/models/apple.usda`, { headers });
+    assert.equal(model.status, 200);
+    assert.equal(model.headers.get('cache-control'), 'private, max-age=3600');
+    assert.equal(await model.text(), '#usda 1.0\n');
+  });
+
+  it('skips the form for a client that is already signed in', async () => {
+    const res = await fetch(`${base}/login?next=%2F%3Fmodel%3Dapple.usda`, { headers: { Cookie: cookie }, redirect: 'manual' });
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get('location'), '/?model=apple.usda');
+  });
+
+  it('ignores tampered cookies', async () => {
+    const tampered = cookie.slice(0, -1) + (cookie.endsWith('A') ? 'B' : 'A');
+    assert.equal((await fetch(`${base}/api/models`, { headers: { Cookie: tampered } })).status, 401);
+    assert.equal((await fetch(`${base}/api/models`, { headers: { Cookie: `other=1; ${SESSION_COOKIE}=garbage` } })).status, 401);
+  });
+
+  it('signs out by clearing the cookie', async () => {
+    const res = await fetch(`${base}/logout`, { headers: { Cookie: cookie }, redirect: 'manual' });
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get('location'), '/login');
+    assert.match(res.headers.getSetCookie()[0], new RegExp(`^${SESSION_COOKIE}=;.*Expires=Thu, 01 Jan 1970`));
+  });
+});
+
+describe('sign-in brute-force protection', () => {
+  let dir, server, base;
+  const attempt = (password) =>
+    fetch(`${base}/login`, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ password }) });
+  before(async () => {
+    dir = await makeFixture();
+    ({ server, base } = await listen(createApp({ dataDir: dir, distDir: path.join(dir, 'none'), rateLimitPerMinute: 0, password: 'the right one' })));
+  });
+  after(async () => {
+    await new Promise((r) => server.close(r));
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+  it('does not count successful sign-ins', async () => {
+    for (let i = 0; i < LOGIN_ATTEMPTS + 2; i++) assert.equal((await attempt('the right one')).status, 303);
+  });
+  it('locks a client out after too many wrong passwords, even for the right one', async () => {
+    for (let i = 0; i < LOGIN_ATTEMPTS; i++) assert.equal((await attempt(`guess ${i}`)).status, 401);
+    const blocked = await attempt('guess again');
+    assert.equal(blocked.status, 429);
+    assert.match(await blocked.text(), /Too many attempts/);
+    assert.equal((await attempt('the right one')).status, 429);
   });
 });
 

@@ -19,6 +19,12 @@ services:
       - PORT=8090
       - NODE_ENV=production
       - DATA_DIR=/app/data
+      # Shared password for the viewer, read from ./.env (git-ignored):
+      #   APP_PASSWORD=your-password
+      # Compose refuses to start without it, so the viewer is never open by accident.
+      - APP_PASSWORD=${APP_PASSWORD:?Set APP_PASSWORD in .env (see README)}
+      # How long a sign-in lasts on a device (days, 1-365).
+      # - SESSION_DAYS=30
       # Behind a reverse proxy (e.g. Nginx Proxy Manager), trust it so client
       # IPs are correct for rate limiting. Use its address/subnet, not "true".
       # - TRUST_PROXY=172.16.0.0/12

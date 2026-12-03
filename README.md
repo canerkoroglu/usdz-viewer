@@ -2,7 +2,7 @@
 
 A lightweight, self-hosted web viewer for **USD / USDA / USDC / USDZ** 3D assets with
 **WebXR passthrough AR** (Meta Quest). One Express server, one Vite/three.js frontend,
-no database, no accounts.
+no database, no user accounts — just one shared password at the door.
 
 - Drop model files in `./data` — they are served **read-only**, never copied or modified.
 - Desktop: orbit / zoom / pan, animation playback, full viewer-side lighting, shadows,
@@ -14,11 +14,15 @@ no database, no accounts.
 
 ## Quick start
 
+Choose the viewer's password and put it in a `.env` file next to `docker-compose.yml`
+(the file is git-ignored; Compose refuses to start without it):
+
 ```bash
+echo 'APP_PASSWORD=choose-a-long-password' > .env
 docker compose up -d --build
 ```
 
-Open **http://localhost:8090**. Put `.usd` / `.usda` / `.usdc` / `.usdz` files in `./data`
+Open **http://localhost:8090** and sign in with that password. Put `.usd` / `.usda` / `.usdc` / `.usdz` files in `./data`
 and press **Refresh** in the Models dialog (or drag & drop a local file onto the viewer to preview
 it without copying it anywhere).
 
@@ -40,19 +44,35 @@ and `no-new-privileges`, restarts unless stopped, and exposes a healthcheck on `
 | `DATA_DIR` | `/app/data` | Directory with the model files (read-only mount) |
 | `TRUST_PROXY` | *(off)* | Trust `X-Forwarded-*` from these proxies: a hop count (`1`), or addresses/subnets/presets (`loopback, 172.16.0.0/12`). Needed behind a reverse proxy so rate limiting sees real client IPs. Avoid `true`. |
 | `RATE_LIMIT_PER_MINUTE` | `600` | Requests per minute per client IP on `/api` and `/models` (`0` disables). The health probe is never limited. |
+| `APP_PASSWORD` | *(none)* | Shared password for the whole viewer (see below). Unset = open to anyone who can reach it; `docker-compose.yml` requires it. |
+| `SESSION_DAYS` | `30` | How long a sign-in lasts on a device (1–365). |
 
 Invalid values stop the server at startup with a clear message.
+
+### Password
+
+With `APP_PASSWORD` set, every page, asset, API call and model download needs a sign-in; only
+`/api/health` (the container healthcheck) stays open. Visitors get a small sign-in form and return
+to the page they asked for — deep links like `/?model=chair.usdz` survive the detour. A device
+stays signed in for `SESSION_DAYS` (an HTTP-only cookie; restarts keep it valid). To sign a
+device out, open **/logout**; to sign *every* device out, change the password and restart.
+After 10 wrong passwords from one IP, sign-in is locked for that IP for 15 minutes.
+
+Behind a reverse proxy, set `TRUST_PROXY` so lock-outs apply per client (not to the proxy) and the
+session cookie is marked `Secure`.
 
 ## HTTP API
 
 | Route | Purpose |
 |---|---|
-| `GET /api/health` | `{"status":"ok","service":"usdz-viewer"}` |
+| `GET /api/health` | `{"status":"ok","service":"usdz-viewer"}` — never needs a password |
+| `GET /login`, `POST /login`, `GET /logout` | Sign-in form, sign-in, sign-out (only when `APP_PASSWORD` is set) |
 | `GET /api/models` | Metadata for every supported file in `./data` (name, extension, size, url). Sorted, Unicode-safe, never cached. |
 | `GET /models/<name>?v=<mtime>` | Streams one model (range requests supported, 1 h cache; the `v` query changes when the file changes). Strict path-traversal protection — only files directly inside `./data` with an allowed extension are served; symlinks are followed only while they stay inside `./data`. |
 
 Errors are JSON (`{"error": "..."}`) on `/api` and `/models`; no paths or stack traces are ever
-returned. See [SECURITY.md](SECURITY.md) for the full security model.
+returned. Without a sign-in, `/api` and `/models` answer `401` and pages redirect to `/login`.
+See [SECURITY.md](SECURITY.md) for the full security model.
 
 ## Deploying the prebuilt image (e.g. the Windows Docker host)
 
@@ -66,7 +86,7 @@ docker compose pull
 docker compose up -d
 ```
 
-The compose file keeps its `build:` block, so `docker compose up -d --build` still builds locally.
+The host needs its own `.env` with `APP_PASSWORD` next to `docker-compose.yml`. The compose file keeps its `build:` block, so `docker compose up -d --build` still builds locally.
 GitHub creates the package as **private** on first publish: either make it public in the package's
 settings on GitHub, or `docker login ghcr.io` on the host with a token that has `read:packages`.
 
@@ -112,7 +132,8 @@ shows dimensions (m / cm), mesh, triangle, material, texture and animation count
 
 ```bash
 npm ci
-DATA_DIR=./data npm start            # API + built app on http://localhost:8090
+DATA_DIR=./data npm start            # API + built app on http://localhost:8090 (no password)
+APP_PASSWORD=dev DATA_DIR=./data npm start   # ...with the sign-in page
 npm run dev                          # Vite dev server on http://localhost:5173 (proxies /api, /models to :8090)
 VITE_HOST=0.0.0.0 npm run dev        # ...deliberately exposed on the LAN
 npm test                             # server + frontend unit tests (Node's built-in runner)

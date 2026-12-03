@@ -819,8 +819,15 @@ function installGroup(group, displayName, meta = {}) {
   invalidate();
 }
 
+// The server answers 401 once the password session has expired: go back to
+// the sign-in page, which returns here (same model) afterwards.
+function redirectToLogin() {
+  location.assign(`/login?next=${encodeURIComponent(location.pathname + location.search)}`);
+}
+
 function onLoadFailed(err, name, token) {
   if (token !== loadToken) return;
+  if (err?.response?.status === 401) return redirectToLogin();
   console.error('Model load failed:', err);
   setLoading(false);
   showError(describeLoadError(err, name));
@@ -1368,6 +1375,7 @@ async function fetchModels({ autoload = false } = {}) {
   listEl.innerHTML = '<div class="list-empty">Loading models…</div>';
   try {
     const res = await fetch('/api/models', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+    if (res.status === 401) return redirectToLogin();
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     // Defensive: only well-formed, same-origin model entries are accepted.

@@ -8,8 +8,11 @@ reproduce and the affected version or commit.
 
 ## Threat model
 
-usdz-viewer is a self-hosted, read-only viewer. It has no accounts, no uploads and no write
-endpoints. The assets worth protecting are:
+usdz-viewer is a self-hosted, read-only viewer. It has no user accounts, no uploads and no write
+endpoints; access can be limited to people who know one shared password (`APP_PASSWORD`). The
+assets worth protecting are:
+
+- the **model library** itself, from people without the password,
 
 - the **host filesystem** outside the model directory,
 - the **container** (its code and environment),
@@ -25,9 +28,12 @@ convinces a user to drag one onto the viewer, controls its contents.
 
 | Risk | Control |
 |---|---|
+| Unauthorised access | With `APP_PASSWORD` set, every route except `GET /api/health` needs a session cookie: pages redirect to `/login`, `/api` and `/models` answer `401`. The cookie is `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, and holds only an expiry plus an HMAC-SHA256 whose key is derived from the password with scrypt (no server-side state; changing the password revokes every session; a stolen cookie does not help guess the password). Passwords are compared in constant time. Responses are `Cache-Control: private` so shared caches never keep them. |
+| Password guessing | 10 failed sign-ins per client IP per 15 minutes, then even the right password is refused until the window ends. |
+| Open redirect after sign-in | The return path must be a same-origin path (`/…`, not `//host` or `/\host`); anything else becomes `/`. |
 | Path traversal / arbitrary file read | Model names must be a single path component with an allowed extension (no `..`, slashes, backslashes, NUL, dotfiles, >255 chars). The real path (after symlinks) must stay inside the data directory, so `x.usdz -> /etc/passwd` is a 404. |
 | Content sniffing / script in model files | `X-Content-Type-Options: nosniff`, explicit non-HTML MIME types, and `Content-Security-Policy: default-src 'none'; sandbox` on every model response. |
-| XSS in the app | Strict CSP: `script-src 'self'`, `style-src 'self'`, no `unsafe-inline`/`unsafe-eval`, `object-src 'none'`, `base-uri 'none'`. The frontend builds DOM with `textContent`, never with untrusted HTML. |
+| XSS in the app | The sign-in page runs no script at all (`default-src 'none'`, its one inline style allowed by hash, `form-action 'self'`) and HTML-escapes everything it echoes. Elsewhere, strict CSP: `script-src 'self'`, `style-src 'self'`, no `unsafe-inline`/`unsafe-eval`, `object-src 'none'`, `base-uri 'none'`. The frontend builds DOM with `textContent`, never with untrusted HTML. |
 | Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY`. |
 | Cross-origin leaks | `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `Referrer-Policy: no-referrer`. |
 | Unneeded browser features | `Permissions-Policy` allows WebXR for this origin only and disables camera, microphone, geolocation, payment, USB, serial, Bluetooth and HID. |
@@ -64,8 +70,10 @@ HSTS is intentionally **not** sent by the app: set it on the TLS-terminating rev
 
 ## Operator checklist
 
+- Set a long `APP_PASSWORD` (Compose requires it) in a git-ignored `.env`, never in a committed file.
 - Put the service behind HTTPS (required for WebXR anyway) and enable HSTS on the proxy.
-- Set `TRUST_PROXY` to the proxy's address or subnet when using one.
+- Set `TRUST_PROXY` to the proxy's address or subnet when using one — without it, sign-in lock-outs
+  hit the proxy's IP (everyone at once) and the session cookie is not marked `Secure`.
 - Keep `./data` writable only by people you trust — the viewer is hardened against hostile
   files, but it still renders whatever is there.
 - Pull new images regularly (`docker compose pull && docker compose up -d`).

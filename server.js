@@ -6,14 +6,17 @@
  *   - GET /api/health        -> liveness probe
  *   - GET /api/models        -> metadata for supported model files in the data dir
  *   - GET /models/:filename  -> stream a single model file (traversal-safe)
+ *   - GET/POST /login, GET /logout -> optional shared-password gate (APP_PASSWORD)
  *
  * The original model files are NEVER copied into the image; they live on the
  * host and are bind-mounted read-only at DATA_DIR (default /app/data).
  *
- * Security model (see SECURITY.md): the server is read-only, has no accounts
- * and no write endpoints. Every request is confined to two directories (dist/
- * and the data dir), responses carry a strict CSP and hardening headers, model
- * files are served as inert downloads, and API/model routes are rate limited.
+ * Security model (see SECURITY.md): the server is read-only, has no user
+ * accounts and no write endpoints; when APP_PASSWORD is set, every route but
+ * the health probe needs a signed session cookie obtained with that one shared
+ * password. Every request is confined to two directories (dist/ and the data
+ * dir), responses carry a strict CSP and hardening headers, model files are
+ * served as inert downloads, and API/model/login routes are rate limited.
  *
  * `createApp()` builds the Express app for a given configuration so the
  * test-suite can run instances against fixture folders; running this file
@@ -24,6 +27,7 @@ import express from 'express';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +72,41 @@ export const CSP_DIRECTIVES = {
   workerSrc: ["'none'"],
   manifestSrc: ["'self'"],
 };
+
+// ---- Shared-password gate (only when APP_PASSWORD is set) ------------------
+
+export const SESSION_COOKIE = 'usdz_session';
+// Failed sign-in attempts allowed per client IP per window before lock-out.
+export const LOGIN_ATTEMPTS = 10;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// The sign-in page is a plain form: no script at all, and its one inline
+// <style> block is allowed by hash rather than with 'unsafe-inline'.
+const LOGIN_STYLE = `
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:grid;place-items:center;padding:24px;background:#0f1115;color:#e6e9ef;font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+form{width:100%;max-width:340px;padding:28px;background:#171a21;border:1px solid #2a2f3a;border-radius:12px;display:grid;gap:12px}
+h1{margin:0;font-size:20px}
+p{margin:0;color:#9aa3b2}
+.error{color:#ff5c5c;background:#3a1d1d;border-radius:7px;padding:8px 10px}
+label{font-size:13px;color:#9aa3b2}
+input{width:100%;padding:11px 12px;font:inherit;color:inherit;background:#0f1115;border:1px solid #3a4150;border-radius:7px}
+input:focus{outline:2px solid #4c8dff;outline-offset:1px}
+button{padding:11px;font:inherit;font-weight:600;color:#fff;background:#4c8dff;border:0;border-radius:7px;cursor:pointer}
+button:hover{background:#6ba1ff}
+`;
+const LOGIN_CSP = [
+  "default-src 'none'",
+  `style-src 'sha256-${crypto.createHash('sha256').update(LOGIN_STYLE).digest('base64')}'`,
+  'img-src data:',
+  "form-action 'self'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+].join('; ');
+const FAVICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%234c8dff' d='M12 2 3 7v10l9 5 9-5V7z'/%3E%3C/svg%3E";
 
 // Model files are data, never documents: if one is opened directly in a tab it
 // must not be able to run script or load anything.
@@ -117,6 +156,10 @@ export function loadConfig(env = process.env) {
     trustProxy: parseTrustProxy(env.TRUST_PROXY),
     // Requests per minute per client IP on /api and /models (0 disables).
     rateLimitPerMinute: parseIntInRange('RATE_LIMIT_PER_MINUTE', env.RATE_LIMIT_PER_MINUTE, 600, 0, 1_000_000),
+    // Shared password for the whole viewer; empty/unset leaves it open.
+    password: env.APP_PASSWORD || '',
+    // How long a sign-in lasts on a device.
+    sessionDays: parseIntInRange('SESSION_DAYS', env.SESSION_DAYS, 30, 1, 365),
   };
 }
 
@@ -207,12 +250,96 @@ function describeModel(name, stat) {
 
 const sendJsonError = (res, status, error) => res.status(status).json({ error });
 
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
+
+/**
+ * Stateless sessions for one shared password. A token is `<expiry>.<mac>`:
+ * nothing is stored server-side, so restarts keep devices signed in, and the
+ * MAC key is derived from the password, so changing APP_PASSWORD signs every
+ * device out. scrypt makes a leaked cookie useless for guessing the password.
+ */
+export function createSessionAuth(password, maxAgeMs) {
+  if (typeof password !== 'string' || password === '') throw new Error('createSessionAuth() requires a password');
+  const key = crypto.scryptSync(password, 'usdz-viewer/session/v1', 32);
+  const passwordDigest = sha256(password);
+  const mac = (data) => crypto.createHmac('sha256', key).update(data).digest('base64url');
+  return {
+    /** Constant-time comparison (both sides hashed to equal length first). */
+    checkPassword(candidate) {
+      return typeof candidate === 'string' && crypto.timingSafeEqual(sha256(candidate), passwordDigest);
+    },
+    issue(now = Date.now()) {
+      const expires = (now + maxAgeMs).toString(36);
+      return `${expires}.${mac(expires)}`;
+    },
+    verify(token, now = Date.now()) {
+      const m = typeof token === 'string' && /^([0-9a-z]{1,12})\.([\w-]{43})$/.exec(token);
+      if (!m) return false;
+      if (!crypto.timingSafeEqual(Buffer.from(m[2]), Buffer.from(mac(m[1])))) return false;
+      return parseInt(m[1], 36) > now;
+    },
+  };
+}
+
+/** Value of one cookie from a Cookie header, or undefined. */
+function readCookie(header, name) {
+  if (typeof header !== 'string') return undefined;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return undefined;
+}
+
+// A path on this origin: printable ASCII without backslashes, starting with a
+// single "/" ("//host" and "/\host" would leave the site).
+const SAFE_NEXT = /^\/(?![/\\])[\x21-\x5b\x5d-\x7e]*$/;
+
+/** Where to go after signing in. Anything that is not a local path becomes "/". */
+export function safeNextPath(value) {
+  if (typeof value !== 'string' || value.length > 2048 || !SAFE_NEXT.test(value)) return '/';
+  if (/^\/log(?:in|out)(?:[/?#]|$)/i.test(value)) return '/';
+  return value;
+}
+
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+function loginPage({ next, error }) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0f1115">
+<title>Sign in · USD Viewer</title>
+<link rel="icon" href="${FAVICON}">
+<style>${LOGIN_STYLE}</style>
+</head>
+<body>
+<form method="post" action="/login">
+<h1>USD Viewer</h1>
+<p>Enter the password to continue.</p>
+${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>\n` : ''}<input type="hidden" name="next" value="${escapeHtml(next)}">
+<input type="text" name="username" value="usdz-viewer" autocomplete="username" hidden>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+<button type="submit">Sign in</button>
+</form>
+</body>
+</html>
+`;
+}
+
 // ---------------------------------------------------------------------------
 // App factory
 // ---------------------------------------------------------------------------
-export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMinute = 600 } = {}) {
+export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMinute = 600, password = '', sessionDays = 30 } = {}) {
   if (!dataDir || !distDir) throw new Error('createApp() requires dataDir and distDir');
   const root = path.resolve(dataDir);
+  const auth = password ? createSessionAuth(password, sessionDays * DAY_MS) : null;
+  // Behind a password, responses must not land in shared (proxy) caches.
+  const cacheScope = auth ? 'private' : 'public';
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy);
@@ -245,6 +372,62 @@ export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMi
       handler: (_req, res) => sendJsonError(res, 429, 'Too many requests, slow down'),
     });
     app.use(['/api', '/models'], limiter);
+  }
+
+  // ---- Shared-password gate -------------------------------------------------
+  if (auth) {
+    const isSignedIn = (req) => auth.verify(readCookie(req.headers.cookie, SESSION_COOKIE));
+    // Secure follows the scheme the client used (set TRUST_PROXY behind a TLS proxy).
+    const cookieOptions = (req) => ({ httpOnly: true, sameSite: 'lax', secure: req.secure, path: '/' });
+    const redirect = (res, to) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(303, to);
+    };
+    const sendLoginPage = (res, status, next, error) => {
+      res.setHeader('Content-Security-Policy', LOGIN_CSP);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(status).type('html').send(loginPage({ next, error }));
+    };
+
+    // Brute-force protection: only failed attempts count, and once the limit
+    // is reached even the right password is refused until the window ends.
+    const loginLimiter = rateLimit({
+      windowMs: LOGIN_WINDOW_MS,
+      limit: LOGIN_ATTEMPTS,
+      skipSuccessfulRequests: true,
+      standardHeaders: 'draft-8',
+      legacyHeaders: false,
+      handler: (req, res) => sendLoginPage(res, 429, safeNextPath(req.body?.next), 'Too many attempts. Try again in a few minutes.'),
+    });
+
+    app.get('/login', (req, res) => {
+      const next = safeNextPath(req.query.next);
+      if (isSignedIn(req)) return redirect(res, next);
+      sendLoginPage(res, 200, next);
+    });
+
+    app.post('/login', express.urlencoded({ extended: false, limit: '2kb', parameterLimit: 10 }), loginLimiter, (req, res) => {
+      const next = safeNextPath(req.body?.next);
+      if (!auth.checkPassword(req.body?.password)) return sendLoginPage(res, 401, next, 'Wrong password.');
+      res.cookie(SESSION_COOKIE, auth.issue(), { ...cookieOptions(req), maxAge: sessionDays * DAY_MS });
+      redirect(res, next);
+    });
+
+    app.get('/logout', (req, res) => {
+      res.clearCookie(SESSION_COOKIE, cookieOptions(req));
+      redirect(res, '/login');
+    });
+
+    // Everything below needs a session — except the container healthcheck.
+    app.use((req, res, next) => {
+      if (req.path === '/api/health' || isSignedIn(req)) return next();
+      res.setHeader('Cache-Control', 'no-store');
+      if (/^\/(api|models)(\/|$)/i.test(req.path)) return sendJsonError(res, 401, 'Authentication required');
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        return res.redirect(302, req.originalUrl === '/' ? '/login' : `/login?next=${encodeURIComponent(req.originalUrl)}`);
+      }
+      res.status(401).type('text/plain').send('Authentication required');
+    });
   }
 
   // API responses must never be served stale (the model list changes whenever
@@ -301,7 +484,7 @@ export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMi
     if (!file) return sendJsonError(res, 404, 'Model not found');
 
     res.setHeader('Content-Type', MIME_TYPES[extOf(candidate)] || 'application/octet-stream');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Cache-Control', `${cacheScope}, max-age=3600`);
     res.setHeader('Content-Security-Policy', MODEL_CSP);
 
     // Relative to the real data root so `send` only inspects the part we
@@ -337,7 +520,7 @@ export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMi
         if (filePath.endsWith('.html')) {
           res.setHeader('Cache-Control', 'no-cache');
         } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.setHeader('Cache-Control', `${cacheScope}, max-age=31536000, immutable`);
         }
       },
     })
@@ -369,6 +552,12 @@ export function start(config = loadConfig()) {
     console.log(`[usdz-viewer] listening on http://${config.host}:${config.port}`);
     console.log(`[usdz-viewer] data directory: ${config.dataDir}`);
     if (config.trustProxy !== false) console.log(`[usdz-viewer] trusting proxy: ${JSON.stringify(config.trustProxy)}`);
+    if (config.password) {
+      console.log(`[usdz-viewer] password protection: on (sign-ins last ${config.sessionDays} days)`);
+      if (config.password.length < 8) console.warn('[usdz-viewer] WARNING: APP_PASSWORD is shorter than 8 characters.');
+    } else {
+      console.warn('[usdz-viewer] WARNING: APP_PASSWORD is not set — anyone who can reach this server can use it.');
+    }
     if (!fs.existsSync(config.distDir)) {
       console.warn(`[usdz-viewer] WARNING: dist directory missing at ${config.distDir} — did you run "npm run build"?`);
     }
@@ -377,8 +566,8 @@ export function start(config = loadConfig()) {
     }
   });
 
-  // Slow-client protection: requests here are bodiless GETs, so headers must
-  // arrive promptly. (Responses — large model downloads — are not limited.)
+  // Slow-client protection: requests here are GETs (plus a tiny sign-in form),
+  // so they must arrive promptly. (Responses — large model downloads — are not limited.)
   server.headersTimeout = 20_000;
   server.requestTimeout = 30_000;
   server.keepAliveTimeout = 5_000;

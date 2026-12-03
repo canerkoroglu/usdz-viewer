@@ -3,6 +3,9 @@ dist/
 *.log
 .DS_Store
 
+# Local secrets (APP_PASSWORD for docker compose).
+.env
+
 # Model assets are bind-mounted at runtime; don't commit large binaries.
 /data/*
 !/data/.gitkeep

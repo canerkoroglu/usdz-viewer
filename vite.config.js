@@ -1,9 +1,9 @@
 import { defineConfig } from 'vite';
 
-// The Express backend (`npm start`) serves /api and /models; in development
-// the Vite server proxies those to it.
+// The Express backend (`npm start`) serves /api, /models and the optional
+// sign-in pages; in development the Vite server proxies those to it.
 const backend = process.env.BACKEND_URL || 'http://localhost:8090';
-const proxy = { '/api': backend, '/models': backend };
+const proxy = { '/api': backend, '/models': backend, '/login': backend, '/logout': backend };
 
 // Minimal, explicit Vite config.
 // - Project root is the repo root; index.html lives here (Vite's default entry).
