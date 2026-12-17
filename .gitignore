@@ -3,8 +3,9 @@ dist/
 *.log
 .DS_Store
 
-# Local secrets (APP_PASSWORD for docker compose).
+# Local secrets (APP_PASSWORD for docker compose) and per-host compose overrides.
 .env
+docker-compose.override.yml
 
 # Model assets are bind-mounted at runtime; don't commit large binaries.
 /data/*

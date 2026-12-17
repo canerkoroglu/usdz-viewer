@@ -2,6 +2,11 @@
 # The ./data directory on the host is bind-mounted read-only; model files are
 # NOT baked into the image. The container runs as a non-root user with a
 # read-only root filesystem and no Linux capabilities.
+#
+# No host port is published: the viewer joins the external `proxy` network
+# (create it once with `docker network create proxy`) and is reached through
+# the reverse proxy on that network at http://usdz-viewer:8090. For local use
+# without a proxy, publish the port in a docker-compose.override.yml (README).
 services:
   usdz-viewer:
     build:
@@ -23,9 +28,10 @@ services:
       - APP_PASSWORD=${APP_PASSWORD:?Set APP_PASSWORD in .env (see README)}
       # How long a sign-in lasts on a device (days, 1-365).
       # - SESSION_DAYS=30
-      # Behind a reverse proxy (e.g. Nginx Proxy Manager), trust it so client
-      # IPs are correct for rate limiting. Use its address/subnet, not "true".
-      # - TRUST_PROXY=172.16.0.0/12
+      # Trust the reverse proxy so rate limits and sign-in lock-outs see real
+      # client IPs: set TRUST_PROXY in .env to the `proxy` network's subnet
+      # (docker network inspect proxy). Empty = trust nothing. Never "true".
+      - TRUST_PROXY=${TRUST_PROXY:-}
       # Requests per minute per client on /api and /models (0 = off).
       # - RATE_LIMIT_PER_MINUTE=600
     # ---- Hardening ----

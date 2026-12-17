@@ -14,17 +14,42 @@ no database, no user accounts — just one shared password at the door.
 
 ## Quick start
 
+The compose file is set up for running behind a reverse proxy such as Nginx Proxy Manager: it
+publishes **no host port** and joins an existing external Docker network named `proxy`, which the
+proxy is attached to as well. Create that network once per host (skip this if it already exists):
+
+```bash
+docker network create proxy
+```
+
 Choose the viewer's password and put it in a `.env` file next to `docker-compose.yml`
-(the file is git-ignored; Compose refuses to start without it):
+(the file is git-ignored; Compose refuses to start without it), then start the viewer:
 
 ```bash
 echo 'APP_PASSWORD=choose-a-long-password' > .env
 docker compose up -d --build
 ```
 
-Open **http://localhost:8090** and sign in with that password. Put `.usd` / `.usda` / `.usdc` / `.usdz` files in `./data`
+Point a proxy host at **`usdz-viewer:8090`** ([see below](#running-behind-nginx-proxy-manager-https)),
+open its URL and sign in with that password. Put `.usd` / `.usda` / `.usdc` / `.usdz` files in `./data`
 and press **Refresh** in the Models dialog (or drag & drop a local file onto the viewer to preview
 it without copying it anywhere).
+
+### Without a reverse proxy
+
+To reach the viewer directly (local testing, or the Quest over USB), publish the port in a
+`docker-compose.override.yml` next to `docker-compose.yml`. Compose merges that file automatically,
+and it is git-ignored, so it stays on the machine that needs it:
+
+```yaml
+services:
+  usdz-viewer:
+    ports:
+      - "127.0.0.1:8090:8090"   # drop "127.0.0.1:" to reach it from the LAN
+```
+
+After `docker compose up -d`, the viewer is at **http://localhost:8090**. The `proxy` network still
+has to exist.
 
 ```
 ./data        ← your models (bind-mounted read-only at /app/data)
@@ -86,7 +111,8 @@ docker compose pull
 docker compose up -d
 ```
 
-The host needs its own `.env` with `APP_PASSWORD` next to `docker-compose.yml`. The compose file keeps its `build:` block, so `docker compose up -d --build` still builds locally.
+The host needs its own `.env` with `APP_PASSWORD` (and `TRUST_PROXY`, see below) next to
+`docker-compose.yml`, and the `proxy` network. The compose file keeps its `build:` block, so `docker compose up -d --build` still builds locally.
 GitHub creates the package as **private** on first publish: either make it public in the package's
 settings on GitHub, or `docker login ghcr.io` on the host with a token that has `read:packages`.
 
@@ -94,15 +120,34 @@ settings on GitHub, or `docker login ghcr.io` on the host with a token that has 
 
 WebXR only works in a **secure context**, so for the Quest you need HTTPS (or `localhost`, see below).
 
-1. NPM → **Proxy Hosts → Add**: domain `3d.example.com`, scheme `http`, forward host = your Docker host IP, **forward port `8090`**. Enable *Block Common Exploits* and *Websockets Support*.
-2. **SSL** tab: request a Let's Encrypt certificate, enable *Force SSL* and *HTTP/2*.
-3. Open `https://3d.example.com` on the Quest.
+NPM and the viewer talk over the shared `proxy` Docker network, so the viewer needs no host port.
+
+1. Attach the NPM container to the `proxy` network (in NPM's own compose file, or
+   `docker network connect proxy <npm-container>`).
+2. NPM → **Proxy Hosts → Add**: domain `3d.example.com`, scheme `http`, **forward host `usdz-viewer`**
+   (the container name), **forward port `8090`**. Enable *Block Common Exploits* and *Websockets Support*.
+3. **SSL** tab: request a Let's Encrypt certificate, enable *Force SSL* and *HTTP/2*.
+4. Tell the viewer to trust the proxy, so rate limits and sign-in lock-outs apply per visitor (not to
+   NPM's address, which would lock everyone out at once) and the session cookie is marked `Secure`.
+   Find the network's subnet and add it to `.env`, then recreate the container:
+
+   ```bash
+   docker network inspect proxy --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
+   ```
+
+   ```bash
+   echo 'TRUST_PROXY=10.200.23.0/24' >> .env   # use the subnet printed above
+   docker compose up -d
+   ```
+
+5. Open `https://3d.example.com` on the Quest.
 
 The frontend uses only relative URLs, so nothing else needs configuring.
 
 ### Testing on a Quest without a domain
 
-Connect the headset over USB with developer mode on, then:
+Publish the port with a `docker-compose.override.yml` ([see above](#without-a-reverse-proxy)), connect
+the headset over USB with developer mode on, then:
 
 ```bash
 adb reverse tcp:8090 tcp:8090
@@ -156,7 +201,7 @@ Dependabot keeps npm packages, GitHub Actions (SHA-pinned) and the base image cu
 
 ```
 Dockerfile              multi-stage build (pinned node:26-alpine), non-root, no npm at runtime
-docker-compose.yml      service, read-only data + root fs, dropped capabilities, healthcheck
+docker-compose.yml      service on the external `proxy` network (no host port), read-only data + root fs, dropped capabilities, healthcheck
 docker-compose.dev.yml  opt-in dev overlay: mounts dist/ + server.js, `node --watch`
 server.js               Express 5 — API, traversal-safe streaming, CSP/headers, rate limits
 SECURITY.md             threat model, controls and how to report issues
