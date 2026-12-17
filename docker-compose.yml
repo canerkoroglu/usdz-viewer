@@ -11,8 +11,6 @@ services:
     container_name: usdz-viewer
     restart: unless-stopped
     init: true
-    ports:
-      - "8090:8090"
     volumes:
       - ./data:/app/data:ro
     environment:
@@ -58,3 +56,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    networks:
+      - proxy
+networks:
+  proxy:
+    external: true
+    name: proxy
