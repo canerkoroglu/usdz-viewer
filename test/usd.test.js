@@ -4,7 +4,19 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 
-import { makeZipGuard, isCrate, isZip, asArrayBuffer, stripVariantSegments, enumerateVariants, propagateStrongBindings, parseLayers, composeUSD } from '../src/usd.js';
+import {
+  makeZipGuard,
+  isCrate,
+  isZip,
+  asArrayBuffer,
+  stripVariantSegments,
+  enumerateVariants,
+  propagateStrongBindings,
+  parseLayers,
+  prepareLayers,
+  composeLayers,
+  skipMaterialSearch,
+} from '../src/usd.js';
 
 const TRIANGLE_USDA = `#usda 1.0
 def Xform "Root"
@@ -95,14 +107,81 @@ describe('propagateStrongBindings()', () => {
   });
 });
 
-describe('parseLayers() / composeUSD()', () => {
+describe('skipMaterialSearch()', () => {
+  const REL = '.material:binding';
+  const plain = () => ({ '/': { fields: {} }, '/Root': { fields: { typeName: 'Xform' } }, '/Root/M': { fields: { typeName: 'Mesh' } } });
+  it('binds root prims to a material that does not exist when a layer has none', () => {
+    const specs = plain();
+    skipMaterialSearch(specs);
+    const [target] = specs[`/Root${REL}`].fields.targetPaths;
+    assert.equal(specs[target], undefined);
+    assert.equal(specs[`/Root/M${REL}`], undefined, 'root prims only');
+  });
+  it('leaves layers with materials, bindings or references alone', () => {
+    for (const extra of [
+      { '/Root/Mat': { fields: { typeName: 'Material' } } },
+      { [`/Root/M${REL}`]: { fields: { targetPaths: ['/X'] } } },
+      { '/Root/Ref': { fields: { references: ['@part.usdc@'] } } },
+      { '/Root/Pay': { fields: { payload: '@part.usdc@' } } },
+    ]) {
+      const specs = { ...plain(), ...extra };
+      const before = structuredClone(specs);
+      skipMaterialSearch(specs);
+      assert.deepEqual(specs, before);
+    }
+    assert.doesNotThrow(() => skipMaterialSearch(undefined));
+  });
+});
+
+describe('composeLayers()', () => {
+  // The USDA parser does not read variant sets, so add them to its spec table.
+  function layersWithVariants() {
+    const layers = prepareLayers(toBuffer(strToU8(TRIANGLE_USDA)));
+    const specs = layers.data.specsByPath;
+    const prim = (fields) => ({ specType: 6, fields });
+    const color = (name, value) => {
+      specs[`/Root/${name}`] = prim({ typeName: 'Material' });
+      specs[`/Root/${name}/S`] = prim({ typeName: 'Shader' });
+      specs[`/Root/${name}/S.info:id`] = { specType: 1, fields: { default: 'UsdPreviewSurface' } };
+      specs[`/Root/${name}/S.inputs:diffuseColor`] = { specType: 1, fields: { default: value } };
+      specs[`/Root/{paint=${name}}/Tri.material:binding`] = { specType: 8, fields: { targetPaths: [`/Root/${name}`] } };
+    };
+    delete specs['/Root.material:binding'];
+    Object.assign(specs['/Root'].fields, { variantSetChildren: ['paint'], variantSelection: { paint: 'Red' } });
+    specs['/Root/{paint=}'] = { specType: 11, fields: { variantChildren: ['Red', 'Blue'] } };
+    color('Red', [1, 0, 0]);
+    color('Blue', [0, 0, 1]);
+    return layers;
+  }
+  const meshOf = (group) => {
+    let mesh = null;
+    group.traverse((o) => o.isMesh && (mesh = o));
+    return mesh;
+  };
+
+  it('composes the same layers repeatedly, once per variant, without changing them', () => {
+    const layers = layersWithVariants();
+    const before = structuredClone(layers.data);
+    const paint = (option) => meshOf(composeLayers(layers, option ? { paint: option } : {}).group);
+    assert.deepEqual(paint().material.color.toArray(), [1, 0, 0], 'authored selection');
+    const blue = paint('Blue');
+    assert.deepEqual(blue.material.color.toArray(), [0, 0, 1]);
+    const red = paint('Red');
+    assert.deepEqual(red.material.color.toArray(), [1, 0, 0]);
+    assert.deepEqual([...red.geometry.attributes.position.array], [...blue.geometry.attributes.position.array]);
+    assert.deepEqual(layers.data, before, 'composing only reads the layers');
+  });
+});
+
+describe('parseLayers() / prepareLayers()', () => {
   it('composes a USDA file into a group containing the mesh', () => {
-    const { group, variants } = composeUSD(toBuffer(strToU8(TRIANGLE_USDA)));
+    const layers = prepareLayers(toBuffer(strToU8(TRIANGLE_USDA)));
+    const { group } = composeLayers(layers);
     const meshes = [];
     group.traverse((o) => o.isMesh && meshes.push(o));
     assert.equal(meshes.length, 1);
     assert.equal(meshes[0].name, 'Tri');
-    assert.deepEqual(variants, []);
+    assert.deepEqual(layers.variants, []);
   });
   it('reads a USDZ package: root layer first, images kept as raw bytes', () => {
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);

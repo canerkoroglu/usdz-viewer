@@ -315,7 +315,9 @@ button { font-family: inherit; }
   padding: 8px 16px 16px;
   -webkit-overflow-scrolling: touch;
 }
-.gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; align-content: start; }
+/* Explicit row height: cards clip their content, so automatic rows would shrink to
+   nothing as soon as the gallery is taller than the dialog. */
+.gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); grid-auto-rows: max-content; gap: 10px; align-content: start; }
 .gallery-list { display: flex; flex-direction: column; gap: 4px; }
 
 .model-card {
@@ -331,6 +333,9 @@ button { font-family: inherit; }
   color: var(--text);
   font-family: inherit;
   transition: border-color 0.12s ease, transform 0.05s ease;
+  /* Cards outside the scrolled view are neither laid out nor painted. */
+  content-visibility: auto;
+  contain-intrinsic-height: auto 170px;
 }
 .model-card:hover { border-color: var(--border-strong); }
 .model-card:active { transform: translateY(1px); }
@@ -362,7 +367,7 @@ button { font-family: inherit; }
 .card-meta .ext { text-transform: uppercase; font-weight: 600; color: var(--accent); letter-spacing: 0.4px; }
 
 /* list mode */
-.gallery-list .model-card { flex-direction: row; align-items: center; gap: 10px; padding: 6px 10px 6px 6px; min-height: 52px; }
+.gallery-list .model-card { flex-direction: row; align-items: center; gap: 10px; padding: 6px 10px 6px 6px; min-height: 52px; contain-intrinsic-height: auto 52px; }
 .gallery-list .card-thumb { width: 68px; flex: 0 0 auto; border-radius: 6px; }
 .gallery-list .card-thumb .ph { font-size: 11px; }
 .gallery-list .card-thumb .ph small,

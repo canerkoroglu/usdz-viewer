@@ -5,8 +5,10 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fsp from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 import { createApp, resolveModelPath, parseTrustProxy, loadConfig, createSessionAuth, safeNextPath, MAX_MODELS, SESSION_COOKIE, LOGIN_ATTEMPTS } from '../server.js';
 
@@ -320,6 +322,80 @@ describe('security headers and hardening', () => {
   it('does not expose server paths or error details in API errors', async () => {
     const body = await (await fetch(`${base}/api/models`)).json();
     assert.ok(!JSON.stringify(body).includes(os.tmpdir()), 'no absolute paths in the catalogue');
+  });
+});
+
+describe('precompressed assets', () => {
+  const JS = 'console.log("plain");';
+  let dir, server, base;
+  // fetch() decodes bodies and picks its own Accept-Encoding, so use raw requests.
+  const get = (url, headers = {}, method = 'GET') =>
+    new Promise((resolve, reject) => {
+      http
+        .request(base + url, { headers, method }, (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        })
+        .on('error', reject)
+        .end();
+    });
+  before(async () => {
+    dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'usdz-viewer-dist-'));
+    await fsp.mkdir(path.join(dir, 'assets'));
+    await fsp.writeFile(path.join(dir, 'index.html'), '<!doctype html>');
+    await fsp.writeFile(path.join(dir, 'assets', 'app-1a2b.js'), JS);
+    await fsp.writeFile(path.join(dir, 'assets', 'app-1a2b.js.br'), zlib.brotliCompressSync(JS));
+    await fsp.writeFile(path.join(dir, 'assets', 'app-1a2b.js.gz'), zlib.gzipSync(JS));
+    await fsp.writeFile(path.join(dir, 'assets', 'plain-3c4d.js'), JS);
+    ({ server, base } = await listen(createApp({ dataDir: dir, distDir: dir, rateLimitPerMinute: 0 })));
+  });
+  after(async () => {
+    server.close();
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('sends the best encoding the client accepts, typed and cached as the original', async () => {
+    const decode = { br: zlib.brotliDecompressSync, gzip: zlib.gunzipSync };
+    for (const [accept, encoding] of [
+      ['gzip, deflate, br', 'br'],
+      ['gzip, deflate', 'gzip'],
+      ['br;q=0, gzip', 'gzip'],
+    ]) {
+      const res = await get('/assets/app-1a2b.js', { 'Accept-Encoding': accept });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers['content-encoding'], encoding, accept);
+      assert.match(res.headers['content-type'], /javascript/);
+      assert.match(res.headers['cache-control'], /immutable/);
+      assert.equal(res.headers.vary, 'Accept-Encoding');
+      assert.equal(decode[encoding](res.body).toString(), JS);
+    }
+  });
+  it('sends the plain file to clients that accept no compression', async () => {
+    for (const headers of [{}, { 'Accept-Encoding': 'identity' }]) {
+      const res = await get('/assets/app-1a2b.js', headers);
+      assert.equal(res.headers['content-encoding'], undefined);
+      assert.equal(res.headers.vary, 'Accept-Encoding', 'caches must keep the variants apart');
+      assert.equal(res.body.toString(), JS);
+    }
+  });
+  it('falls back to the plain file when a build has no compressed copies', async () => {
+    const res = await get('/assets/plain-3c4d.js', { 'Accept-Encoding': 'gzip, br' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['content-encoding'], undefined);
+    assert.equal(res.body.toString(), JS);
+  });
+  it('answers HEAD and conditional requests for the compressed copy', async () => {
+    const headers = { 'Accept-Encoding': 'br' };
+    const head = await get('/assets/app-1a2b.js', headers, 'HEAD');
+    assert.equal(head.headers['content-encoding'], 'br');
+    const cached = await get('/assets/app-1a2b.js', { ...headers, 'If-None-Match': head.headers.etag });
+    assert.equal(cached.status, 304);
+  });
+  it('does not mislabel missing assets as compressed', async () => {
+    const res = await get('/assets/gone.js', { 'Accept-Encoding': 'br' });
+    assert.equal(res.status, 404);
+    assert.equal(res.headers['content-encoding'], undefined);
   });
 });
 

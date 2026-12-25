@@ -6,10 +6,12 @@ import assert from 'node:assert/strict';
 import {
   clamp,
   stepDecimals,
+  stepIntensity,
   deepMerge,
   mergeKnown,
   isValidModelEntry,
   foldText,
+  compareNames,
   namesMatch,
   extOf,
   formatSize,
@@ -35,6 +37,24 @@ describe('clamp / stepDecimals', () => {
     assert.equal(stepDecimals(1e-9), 6, 'capped at 6');
     assert.equal(stepDecimals(0), 0);
     assert.equal(stepDecimals(NaN), 0);
+  });
+});
+
+describe('stepIntensity()', () => {
+  const range = { max: 10, step: 0.05 };
+  it('steps by a quarter and back', () => {
+    assert.equal(stepIntensity(2.4, true, range), 3);
+    assert.equal(stepIntensity(3, false, range), 2.4);
+  });
+  it('moves at least one step, so it reaches 0 and leaves it again', () => {
+    assert.equal(stepIntensity(0.05, false, range), 0);
+    assert.equal(stepIntensity(0, false, range), 0);
+    assert.equal(stepIntensity(0, true, range), 0.05);
+    assert.equal(stepIntensity(0.05, true, range), 0.1);
+  });
+  it('stays in range', () => {
+    assert.equal(stepIntensity(9.5, true, range), 10);
+    assert.equal(stepIntensity(8, true, { max: 100, step: 1 }), 10);
   });
 });
 
@@ -118,6 +138,10 @@ describe('isValidModelEntry()', () => {
 describe('text helpers', () => {
   it('foldText strips accents and case', () => {
     assert.equal(foldText('Küçük KÖŞE'), 'kucuk kose');
+  });
+  it('compareNames sorts naturally, ignoring case and accents', () => {
+    assert.deepEqual(['model 10', 'Zebra', 'Model 9', 'élan', 'apple'].sort(compareNames), ['apple', 'élan', 'Model 9', 'model 10', 'Zebra']);
+    assert.equal(compareNames('Kup', 'küp'), 0);
   });
   it('namesMatch is equality or containment, accent/case-insensitive', () => {
     assert.ok(namesMatch('Walk', 'walk'));
