@@ -9,6 +9,15 @@ export function stepDecimals(step) {
   return clamp(Math.ceil(-Math.log10(step) - 1e-9), 0, 6);
 }
 
+/**
+ * One press of a brighter / darker button: ×1.25 or ÷1.25 on the slider's grid,
+ * at least one `step` (so 0 can be left again), within 0…`max`.
+ */
+export function stepIntensity(value, brighter, { max, step }) {
+  const next = brighter ? Math.max(value * 1.25, value + step) : Math.min(value / 1.25, value - step);
+  return clamp(Number((Math.round(next / step) * step).toFixed(stepDecimals(step))), 0, max);
+}
+
 export const isPlainObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 
 // Keys that would reach Object.prototype through an ordinary assignment.
@@ -69,6 +78,13 @@ export function isValidModelEntry(m) {
 
 /** Accent/case-insensitive text for search ("kucuk" matches "Küçük"). */
 export const foldText = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+/**
+ * Natural, case- and accent-insensitive order for file names ("model 9" before
+ * "model 10"). One shared collator: localeCompare() with options builds a new
+ * one for every comparison.
+ */
+export const compareNames = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true }).compare;
 
 /**
  * Loose name match used to pair animation clips with variant options:

@@ -14,6 +14,8 @@ const CRATE_MAGIC = [0x50, 0x58, 0x52, 0x2d, 0x55, 0x53, 0x44, 0x43]; // "PXR-US
 const LAYER_EXT = new Set(['usd', 'usda', 'usdc']);
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'avif']);
 
+const SPEC_RELATIONSHIP = 8; // SdfSpecType, as used in three's spec tables
+
 /** Property-path suffix of a material binding relationship. */
 export const MATERIAL_BINDING_REL = '.material:binding';
 
@@ -79,17 +81,50 @@ export function propagateStrongBindings(specs) {
     }
   }
   if (!strong.length) return;
-  strong.sort((a, b) => b.prim.length - a.prim.length); // deepest ancestor wins
-  const isPrimKey = (k) => !k.slice(k.lastIndexOf('/')).includes('.');
+  const byPrim = new Map(strong.map((s) => [s.prim, s.spec]));
+  // Walking up from the prim finds the deepest strong ancestor first, and that one wins.
+  const strongAncestor = (k) => {
+    for (let i = k.lastIndexOf('/'); i > 0; i = k.lastIndexOf('/', i - 1)) {
+      const spec = byPrim.get(k.slice(0, i));
+      if (spec) return spec;
+    }
+    return null;
+  };
+  const isPrimKey = (k) => !k.includes('.', k.lastIndexOf('/'));
   const isMesh = (k) => specs[k]?.fields?.typeName === 'Mesh' || specs[stripVariantSegments(k)]?.fields?.typeName === 'Mesh';
   for (const k of Object.keys(specs)) {
     if (!isPrimKey(k)) continue;
-    const anc = strong.find((a) => k.startsWith(a.prim + '/'));
-    if (!anc || !isMesh(k)) continue;
-    specs[k + REL] = { ...anc.spec, fields: { ...anc.spec.fields, bindMaterialAs: 'weakerThanDescendants' } };
+    const spec = strongAncestor(k);
+    if (!spec || !isMesh(k)) continue;
+    specs[k + REL] = { ...spec, fields: { ...spec.fields, bindMaterialAs: 'weakerThanDescendants' } };
     const props = specs[k].fields?.properties;
     if (Array.isArray(props) && !props.includes('material:binding')) specs[k].fields.properties = [...props, 'material:binding'];
   }
+}
+
+/** Target of the placeholder bindings below: a path no prim can have. */
+const NO_MATERIAL = '/__no_material__';
+
+/**
+ * For every mesh without a material binding, three's composer searches the
+ * whole spec table for one, which takes seconds on a CAD-like scene with
+ * thousands of plain meshes. When a layer has no material at all the search
+ * cannot find anything, so give its root prims a binding to a material that
+ * does not exist: the composer then stops at once, with the same default
+ * material as a result (mutates `specs`).
+ *
+ * Layers with references are left alone: there the composer would put the
+ * root's binding on top of the materials of the referenced geometry.
+ */
+export function skipMaterialSearch(specs) {
+  if (!specs) return;
+  const roots = [];
+  for (const k in specs) {
+    const fields = specs[k]?.fields;
+    if (k.endsWith(MATERIAL_BINDING_REL) || fields?.typeName === 'Material' || fields?.references || fields?.payload) return;
+    if (k.length > 1 && k.lastIndexOf('/') === 0 && !k.includes('.')) roots.push(k);
+  }
+  for (const k of roots) specs[k + MATERIAL_BINDING_REL] = { specType: SPEC_RELATIONSHIP, fields: { targetPaths: [NO_MATERIAL] } };
 }
 
 /**
@@ -162,20 +197,23 @@ export function parseLayers(buffer) {
 }
 
 /**
- * Synchronously compose a USD buffer into a three.js Group.
+ * Everything about a file that does not depend on the selected variants: its
+ * parsed layers, prepared for the composer, plus its variant sets. Composing
+ * only reads them, so one result can be composed again and again.
+ */
+export function prepareLayers(buffer) {
+  const layers = parseLayers(buffer);
+  propagateStrongBindings(layers.data?.specsByPath);
+  for (const layer of new Set([layers.data, ...Object.values(layers.assets)])) skipMaterialSearch(layer?.specsByPath);
+  return { ...layers, variants: enumerateVariants(layers.data) };
+}
+
+/**
+ * Synchronously compose prepared layers into a three.js Group.
  * Textures load asynchronously; await `ready` before relying on them.
  */
-export function composeUSD(buffer, variantSelections = {}) {
-  const { data, assets, basePath } = parseLayers(buffer);
-  propagateStrongBindings(data?.specsByPath);
+export function composeLayers({ data, assets, basePath }, variantSelections = {}) {
   const composer = new USDComposer(DefaultLoadingManager);
   const group = composer.compose(data, assets, variantSelections, basePath);
-  return {
-    group,
-    variants: enumerateVariants(data),
-    ready: Promise.all(composer.texturePromises || []),
-    data,
-    assets,
-    basePath,
-  };
+  return { group, ready: Promise.all(composer.texturePromises || []) };
 }

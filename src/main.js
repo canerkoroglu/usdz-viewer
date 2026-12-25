@@ -8,9 +8,11 @@ import {
   Sphere,
   Vector3,
   Quaternion,
+  Ray,
   HemisphereLight,
   DirectionalLight,
   PointLight,
+  BoxGeometry,
   PlaneGeometry,
   RingGeometry,
   ShadowMaterial,
@@ -26,7 +28,6 @@ import {
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ARButton } from 'three/addons/webxr/ARButton.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 
 import {
   STORAGE_KEYS,
@@ -46,10 +47,12 @@ import {
   clamp,
   deg2rad,
   stepDecimals,
+  stepIntensity,
   deepMerge,
   mergeKnown,
   isValidModelEntry,
   foldText,
+  compareNames,
   namesMatch,
   extOf,
   formatSize,
@@ -63,13 +66,23 @@ import {
 import { $, el, isTypingTarget } from './dom.js';
 import { loadJSON, saveJSON } from './storage.js';
 import { loadAllThumbs, putThumb } from './thumbstore.js';
-import { composeUSD } from './usd.js';
+import { prepareLayers, composeLayers } from './usd.js';
 import { applyMaterialXFallbacks } from './mtlx.js';
+import { arClipPlanes, layOnSurface, PanelFollower, rayToModel, rayToSurface, surfaceNormal, twoHandChange } from './arinput.js';
+import { ARPanel } from './arpanel.js';
 
 import './style.css';
 
 // Deep link: /?model=<filename> opens that model directly (see fetchModels).
 const linkedModel = new URLSearchParams(location.search).get('model');
+// Exposes window.__viewer (see the end of this file).
+const DEBUG = !!import.meta.env?.DEV || new URLSearchParams(location.search).has('debug');
+
+// The model list is requested before the (slow, blocking) renderer set-up below,
+// so the answer is usually there by the time it is needed.
+const requestModelList = () => fetch('/api/models', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+const firstModelList = requestModelList();
+firstModelList.catch(() => {}); // reported by fetchModels()
 
 // Gallery view state (grid/list, sort, format filter) — persisted separately
 // from the render settings so "Reset all" leaves it alone.
@@ -96,6 +109,7 @@ const renderer = new WebGLRenderer({ antialias: true, alpha: true, powerPreferen
 renderer.outputColorSpace = SRGBColorSpace;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = PCFShadowMap; // PCFSoftShadowMap was removed in three r186
+renderer.shadowMap.autoUpdate = false; // redrawn on demand, see invalidate()
 renderer.xr.enabled = true;
 // updateStyle=false: never write inline width/height on the canvas — CSS keeps
 // it at 100% of its holder, so it can never overflow with a stale inline size.
@@ -106,9 +120,20 @@ canvasHolder.appendChild(renderer.domElement);
 // `framesToRender` > 0. Anything that changes what's on screen calls
 // invalidate(); a few frames are requested so damping and shadow-map updates
 // settle. Starts non-zero so the first paint happens.
+//
+// The shadow map is seen from the key light, not from the camera, so moving the
+// camera leaves it valid: camera-only changes call invalidateView() and skip the
+// shadow pass, which would otherwise draw every mesh a second time.
 let framesToRender = 3;
-function invalidate(frames = 3) {
+function invalidateView(frames = 3) {
   if (frames > framesToRender) framesToRender = frames;
+}
+function invalidateShadows() {
+  renderer.shadowMap.needsUpdate = true; // three clears it once the map is drawn
+}
+function invalidate(frames = 3) {
+  invalidateShadows();
+  invalidateView(frames);
 }
 
 const scene = new Scene();
@@ -124,7 +149,6 @@ controls.update();
 
 // Lightweight, generated IBL (no external HDR download). The generator's GPU
 // resources are released once the environment texture exists.
-RectAreaLightUniformsLib.init();
 const pmrem = new PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 pmrem.dispose();
@@ -167,7 +191,6 @@ scene.add(pointLight);
 const groundMat = new ShadowMaterial({ opacity: 0.5 });
 groundMat.color = new Color(0x000000);
 const groundMesh = new Mesh(new PlaneGeometry(1, 1), groundMat);
-groundMesh.rotation.x = -Math.PI / 2;
 groundMesh.receiveShadow = true;
 scene.add(groundMesh);
 
@@ -224,6 +247,11 @@ function updateLightRig() {
   keyLight.target.position.set(c.x, c.y + modelHalfHeight * modelContainer.scale.y, c.z);
   keyLight.target.updateMatrixWorld();
   fillLight.position.set(settings.fill.x * s, settings.fill.y * s, settings.fill.z * s);
+  if (ar.active) {
+    // In a room the model can stand anywhere: light it from the same side everywhere.
+    keyLight.position.add(c);
+    fillLight.position.add(c);
+  }
   fillLight.target.position.copy(keyLight.target.position);
   fillLight.target.updateMatrixWorld();
 }
@@ -252,12 +280,11 @@ function applyShadows() {
       for (const m of materialsOf(o)) m.needsUpdate = true;
     });
   }
-  renderer.shadowMap.needsUpdate = true;
   invalidate();
 }
 
 function applyGround() {
-  groundMesh.visible = settings.ground.enabled && !ar.active;
+  groundMesh.visible = settings.ground.enabled && (!ar.active || ar.placed);
   groundMat.opacity = settings.ground.opacity;
   groundMat.color.set(settings.ground.color);
   groundMesh.receiveShadow = settings.ground.receive;
@@ -265,11 +292,15 @@ function applyGround() {
   invalidate();
 }
 
-// The ground follows the model's base and is sized relative to the model.
+// The ground follows the model's base and is sized relative to the model. In AR
+// it lies on the real surface, just large enough for the shadow (it is blended
+// over the camera image, so every covered pixel costs time).
+const _level = new Quaternion();
 function updateGroundFollow() {
   const c = modelContainer.position;
   groundMesh.position.set(c.x, c.y, c.z);
-  const s = Math.max(0.5, settings.ground.size) * modelScaleFactor();
+  layOnSurface(ar.active ? ar.placeQuat : _level, groundMesh.quaternion);
+  const s = clamp(settings.ground.size, 0.5, ar.active ? AR_GROUND_SIZE : Infinity) * modelScaleFactor();
   groundMesh.scale.set(s, s, 1);
 }
 
@@ -295,6 +326,8 @@ function updateModelDependents() {
   updateGroundFollow();
   updateLightRig();
   updateShadowCamera();
+  if (ar.active) applyARClip();
+  invalidateShadows();
 }
 
 function applyTransform() {
@@ -310,11 +343,14 @@ function applyTransform() {
   invalidate();
 }
 
-function applyPerformance() {
+function applyPerformance({ force = false } = {}) {
+  if (renderer.xr.isPresenting) return; // the headset sets the size; three puts the canvas back afterwards
   const q = PERF_QUALITY[settings.performance.quality] || PERF_QUALITY.medium;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q.pixelRatio));
+  const ratio = Math.min(window.devicePixelRatio || 1, q.pixelRatio);
+  // Setting it reallocates the drawing buffer even when nothing changed.
+  if (force || renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio);
   resizeToDisplay(); // re-match the drawing buffer to the new pixel ratio
-  invalidate();
+  invalidateView();
 }
 
 function applyAll() {
@@ -465,6 +501,7 @@ function refreshPresetButtons() {
 function refreshAllControls() {
   for (const k of Object.keys(ui)) ui[k].refresh?.();
   refreshPresetButtons();
+  refreshARPanel();
 }
 
 // A settings getter/setter helper that also applies + is concise.
@@ -644,8 +681,9 @@ function persistSections() {
 // ===========================================================================
 // Presets, transform actions
 // ===========================================================================
+const DEFAULT_LIGHTING = Object.fromEntries(['env', 'ambient', 'key', 'fill', 'point', 'shadow'].map((section) => [section, DEFAULT_SETTINGS[section]]));
 function applyLightingPreset(key) {
-  const p = LIGHTING_PRESETS[key];
+  const p = key === 'default' ? DEFAULT_LIGHTING : LIGHTING_PRESETS[key];
   if (!p) return;
   deepMerge(settings, p);
   settings.preset = key;
@@ -756,6 +794,10 @@ function detectEmbeddedLights(group) {
 }
 
 function fitCameraToObject(object3d, offset = 1.2) {
+  if (ar.active) {
+    ar.refit = true; // the headset drives the camera: frame the model once AR ends
+    return;
+  }
   resizeToDisplay(); // ensure camera.aspect matches the current viewport before fitting
   _box.setFromObject(object3d);
   if (_box.isEmpty()) return;
@@ -777,7 +819,7 @@ function fitCameraToObject(object3d, offset = 1.2) {
   controls.minDistance = r * 0.2;
   controls.maxDistance = dist * 12;
   controls.update();
-  invalidate();
+  invalidateView();
 }
 
 // Put a parsed USD group on stage: replaces the current model, normalizes it,
@@ -812,7 +854,10 @@ function installGroup(group, displayName, meta = {}) {
   if (!meta.keepCamera) fitCameraToObject(modelContainer);
   setupAnimation(group);
   renderModelInfo(displayName, group, meta);
-  if (meta.thumbKey && !ar.active) maybeRequestThumbnail(meta.thumbKey, meta.thumbVersion);
+  if (ar.active) {
+    modelContainer.visible = ar.placed;
+    showARPrompt();
+  } else if (meta.thumbKey) maybeRequestThumbnail(meta.thumbKey, meta.thumbVersion);
   loadedModelName = displayName;
   setCurrentModelName(displayName);
   setLoading(false);
@@ -841,47 +886,93 @@ function onLoadFailed(err, name, token) {
 
 // ---- USD parsing ------------------------------------------------------------
 // The format-level work (layers, variants, binding strength) lives in usd.js.
-const fileLoader = new FileLoader().setResponseType('arraybuffer');
 
-// Parse off the current task (so the "Loading…" text paints first) and wait
-// for the textures. `bakeCache` holds MaterialX bakes for this one source file;
-// status messages are dropped once `token` is superseded.
-async function parseBuffer(buffer, { selections: variantSelections = {}, bakeCache, token }) {
-  await new Promise((r) => setTimeout(r, 20));
-  const result = composeUSD(buffer, variantSelections);
-  _lastParsedData = result.data;
-  await result.ready;
+// The tables area lights are shaded with make up a third of three's code size
+// and few files contain such a light, so they are fetched when one shows up.
+let areaLightTables = null;
+function loadAreaLightTables() {
+  areaLightTables ??= import('three/addons/lights/RectAreaLightUniformsLib.js')
+    .then(({ RectAreaLightUniformsLib }) => RectAreaLightUniformsLib.init())
+    .catch((e) => {
+      areaLightTables = null; // retry with the next model
+      console.warn('Area lights are unavailable:', e);
+    });
+  return areaLightTables;
+}
+
+function hasAreaLight(group) {
+  let found = false;
+  group.traverse((o) => {
+    if (o.isRectAreaLight) found = true;
+  });
+  return found;
+}
+
+// Parsing and composing block the main thread: let "Loading…" paint first.
+const nextPaint = () => new Promise((r) => setTimeout(r, 20));
+
+// Compose prepared layers and wait for the textures. `bakeCache` holds MaterialX
+// bakes for this one source file; status messages are dropped once `token` is
+// superseded.
+async function buildModel(layers, { selections = {}, bakeCache, token }) {
+  const { group, ready } = composeLayers(layers, selections);
+  if (DEBUG) _lastParsedData = layers.data;
+  await Promise.all([ready, hasAreaLight(group) && loadAreaLightTables()]);
+  let notes = [];
   // Materials driven by MaterialX node graphs (procedural recolours etc.) are
   // beyond the composer; bake them to textures so variants render correctly.
   try {
-    const effective = Object.fromEntries(result.variants.map((v) => [v.name, variantSelections[v.name] || v.selected]));
+    const effective = Object.fromEntries(layers.variants.map((v) => [v.name, selections[v.name] || v.selected]));
+    const isStale = () => token !== loadToken;
     const onStatus = (msg) => {
-      if (token === loadToken) setLoading(true, msg);
+      if (!isStale()) setLoading(true, msg);
     };
-    const { applied, notes } = await applyMaterialXFallbacks(result.group, result.data?.specsByPath, result.assets, effective, result.basePath, onStatus, bakeCache);
-    result.materialNotes = notes;
-    if (applied) console.info(`MaterialX: baked ${applied} texture map${applied === 1 ? '' : 's'} the composer could not resolve.`);
+    const baked = await applyMaterialXFallbacks(group, layers.data?.specsByPath, layers.assets, effective, layers.basePath, { onStatus, cache: bakeCache, isStale });
+    notes = baked.notes;
+    if (baked.applied) console.info(`MaterialX: baked ${baked.applied} texture map${baked.applied === 1 ? '' : 's'} the composer could not resolve.`);
     for (const note of notes) console.info('MaterialX:', note);
   } catch (e) {
     console.warn('MaterialX fallback failed:', e);
   }
-  return result;
+  return { group, notes };
 }
 
-// The source of the model on stage, kept so variants can be switched without
-// a re-download. Replaced only once another model has parsed successfully, so
-// a failed load leaves the displayed model's variants usable.
-const source = { buffer: null, name: null, meta: null, variants: [], selections: {}, notes: [], bakeCache: new Map() };
-let _lastParsedData = null; // root layer of the last compose (debug/inspection)
-function rememberSource(buffer, name, meta, variants, notes, bakeCache) {
-  source.notes = notes || [];
-  source.buffer = buffer;
+// The source of the model on stage, kept so variants can be switched without a
+// re-download or a re-parse (`layers` stays null for files without variants, so
+// their memory is freed). Replaced only once another model has parsed
+// successfully, so a failed load leaves the displayed model's variants usable.
+const source = { layers: null, name: null, meta: null, variants: [], selections: {}, notes: [], bakeCache: new Map() };
+let _lastParsedData = null; // root layer of the last compose (debug hook only)
+function rememberSource(layers, name, meta, notes, bakeCache) {
+  const { variants } = layers;
+  source.notes = notes;
+  source.layers = variants.length ? layers : null;
   source.name = name;
   source.meta = meta;
   source.variants = variants;
   source.selections = Object.fromEntries(variants.map((v) => [v.name, v.selected]));
   source.bakeCache = bakeCache;
   renderVariantsUI();
+}
+
+// The model download in flight. Picking another model cancels it, so the new
+// one does not have to share the connection with a file nobody waits for.
+let download = null; // { url, loader }
+function cancelDownload() {
+  download?.loader.abort();
+  download = null;
+}
+async function downloadModel(url, onProgress) {
+  if (download?.url !== url) {
+    cancelDownload();
+    download = { url, loader: new FileLoader().setResponseType('arraybuffer') };
+  }
+  const current = download;
+  try {
+    return await current.loader.loadAsync(url, onProgress);
+  } finally {
+    if (download === current) download = null;
+  }
 }
 
 let loadToken = 0;
@@ -892,20 +983,23 @@ async function loadModel(model) {
   clearError();
   hideEmpty();
   try {
-    const buffer = await fileLoader.loadAsync(model.url, (e) => {
+    const buffer = await downloadModel(model.url, (e) => {
       if (token === loadToken) setLoading(true, `Loading ${model.name}…${formatPct(e)}`);
     });
     if (token !== loadToken) return; // a newer selection superseded this one
     setLoading(true, `Preparing ${model.name}…`);
+    await nextPaint();
+    if (token !== loadToken) return;
+    const layers = prepareLayers(buffer);
     const bakeCache = new Map();
-    const parsed = await parseBuffer(buffer, { bakeCache, token });
+    const { group, notes } = await buildModel(layers, { bakeCache, token });
     if (token !== loadToken) {
-      disposeGroup(parsed.group);
+      disposeGroup(group);
       return;
     }
     const meta = { size: model.size, extension: model.extension, thumbKey: model.name, thumbVersion: model.modified };
-    rememberSource(buffer, model.name, meta, parsed.variants, parsed.materialNotes, bakeCache); // before install so Model info sees the sets
-    installGroup(parsed.group, model.name, meta);
+    rememberSource(layers, model.name, meta, notes, bakeCache); // before install so Model info sees the sets
+    installGroup(group, model.name, meta);
   } catch (err) {
     onLoadFailed(err, model.name, token);
   }
@@ -913,7 +1007,7 @@ async function loadModel(model) {
 
 // Re-compose the current model with a different variant selection.
 async function applyVariant(setName, option) {
-  if (!source.buffer) return;
+  if (!source.layers) return;
   const set = source.variants.find((v) => v.name === setName);
   // Animation-like variant sets switch the playing clip instantly (three has
   // already loaded every clip, so re-composing would change nothing anyway).
@@ -932,15 +1026,16 @@ async function applyVariant(setName, option) {
   setLoading(true, `Switching ${setName} → ${option}…`);
   clearError();
   try {
-    const parsed = await parseBuffer(source.buffer, { selections: source.selections, bakeCache: source.bakeCache, token });
+    await nextPaint();
+    if (token !== loadToken) return;
+    const { group, notes } = await buildModel(source.layers, { selections: source.selections, bakeCache: source.bakeCache, token });
     if (token !== loadToken) {
-      disposeGroup(parsed.group);
+      disposeGroup(group);
       return;
     }
-    source.variants = parsed.variants.map((v) => ({ ...v, selected: source.selections[v.name] || v.selected }));
-    source.notes = parsed.materialNotes || [];
+    source.notes = notes;
     renderVariantsUI();
-    installGroup(parsed.group, source.name, { ...source.meta, thumbKey: undefined, keepCamera: true });
+    installGroup(group, source.name, { ...source.meta, thumbKey: undefined, keepCamera: true });
   } catch (err) {
     if (token === loadToken) {
       // Keep the controls in step with what is still on stage.
@@ -994,6 +1089,7 @@ async function loadLocalFile(file) {
     return;
   }
   const token = ++loadToken;
+  cancelDownload();
   if (genState.running) genState.cancel = true;
   const name = `${file.name} (local file)`;
   hideVariantsUI();
@@ -1002,11 +1098,13 @@ async function loadLocalFile(file) {
   hideEmpty();
   try {
     const buffer = await file.arrayBuffer();
+    await nextPaint();
     if (token !== loadToken) return;
+    const layers = prepareLayers(buffer);
     const bakeCache = new Map();
-    const parsed = await parseBuffer(buffer, { bakeCache, token });
+    const { group, notes } = await buildModel(layers, { bakeCache, token });
     if (token !== loadToken) {
-      disposeGroup(parsed.group);
+      disposeGroup(group);
       return;
     }
     activeModelName = null; // not one of the server models
@@ -1015,8 +1113,8 @@ async function loadLocalFile(file) {
     renderModelList();
     setUrlModel(null); // a local file has no shareable server URL
     const meta = { size: file.size, extension: extOf(file.name) };
-    rememberSource(buffer, name, meta, parsed.variants, parsed.materialNotes, bakeCache);
-    installGroup(parsed.group, name, meta);
+    rememberSource(layers, name, meta, notes, bakeCache);
+    installGroup(group, name, meta);
   } catch (err) {
     onLoadFailed(err, file.name, token);
   }
@@ -1201,6 +1299,7 @@ function updateTransportUI() {
     arBtn.hidden = !has;
     arBtn.textContent = anim.playing ? '⏸' : '▶';
   }
+  refreshARPanel();
   if (!has) return;
   const play = $('#anim-play');
   play.textContent = anim.playing ? '⏸' : '▶';
@@ -1370,16 +1469,16 @@ function renderEmbeddedList() {
 let models = [];
 let activeModelName = null;
 
-async function fetchModels({ autoload = false } = {}) {
+async function fetchModels({ autoload = false, request = requestModelList() } = {}) {
   const listEl = $('#model-list');
   listEl.innerHTML = '<div class="list-empty">Loading models…</div>';
   try {
-    const res = await fetch('/api/models', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+    const res = await request;
     if (res.status === 401) return redirectToLogin();
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     // Defensive: only well-formed, same-origin model entries are accepted.
-    models = Array.isArray(data.models) ? data.models.filter(isValidModelEntry) : [];
+    models = Array.isArray(data.models) ? data.models.filter(isValidModelEntry).map((m) => ({ ...m, folded: foldText(m.name) })) : [];
     renderModelList();
     $('#model-count').textContent = `${models.length} model${models.length === 1 ? '' : 's'}`;
     $('#data-note').textContent = data.warning ? `⚠ ${data.warning}` : '';
@@ -1389,7 +1488,7 @@ async function fetchModels({ autoload = false } = {}) {
       // Honour a ?model= deep link (exact name first, then accent/case-insensitive).
       let wanted = null;
       if (linkedModel) {
-        wanted = models.find((m) => m.name === linkedModel) || models.find((m) => foldText(m.name) === foldText(linkedModel)) || null;
+        wanted = models.find((m) => m.name === linkedModel) || models.find((m) => m.folded === foldText(linkedModel)) || null;
       }
       selectModel(wanted || models[0], { keepTransform: true }); // restore the persisted transform on start-up
       if (linkedModel && !wanted) {
@@ -1438,7 +1537,7 @@ function maybeRequestThumbnail(name, version) {
   const t = thumbs.get(name);
   if (t && t.dataUrl && t.v === version) return;
   thumbPending = { name, version, framesLeft: 2 }; // capture once the fitted view has been drawn
-  invalidate(3);
+  invalidateView(3);
 }
 
 // Must run synchronously right after renderer.render() — the WebGL drawing
@@ -1468,9 +1567,7 @@ function afterFrameDrawn() {
   thumbPending = null;
   try {
     const dataUrl = captureThumbnail();
-    thumbSave(name, { v: version, dataUrl, at: Date.now() }).then(() => {
-      if (!$('#models-modal').hidden) renderModelList();
-    });
+    thumbSave(name, { v: version, dataUrl, at: Date.now() }).then(() => refreshCards(name));
   } catch (e) {
     console.warn('Preview capture failed:', e);
     resolveThumbWaiter(name);
@@ -1525,9 +1622,10 @@ async function generateAllPreviews() {
     if (genState.cancel) break; // also set when the user picks a model mid-run
     text.textContent = `Generating previews ${done + 1} / ${todo.length} — ${m.name}`;
     bar.style.width = `${Math.round((done / todo.length) * 100)}%`;
+    const previous = activeModelName;
     await loadModelAndCapture(m);
     done++;
-    renderModelList();
+    refreshCards(previous, m.name);
   }
   bar.style.width = '100%';
   text.textContent = genState.cancel ? `Stopped after ${done} of ${todo.length}.` : `Done — ${done} preview${done === 1 ? '' : 's'} generated.`;
@@ -1545,11 +1643,11 @@ async function generateAllPreviews() {
 }
 
 // ---- Gallery rendering -----------------------------------------------------
-const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+const byName = (a, b) => compareNames(a.name, b.name);
 const SORTERS = {
   name: byName,
   size: (a, b) => a.size - b.size || byName(a, b),
-  modified: (a, b) => new Date(a.modified) - new Date(b.modified) || byName(a, b),
+  modified: (a, b) => (a.modified > b.modified) - (a.modified < b.modified) || byName(a, b), // ISO dates sort as text
   extension: (a, b) => a.extension.localeCompare(b.extension) || byName(a, b),
 };
 
@@ -1557,7 +1655,7 @@ function visibleModels() {
   const q = foldText($('#model-search')?.value || '').trim();
   const dir = gallery.dir === 'desc' ? -1 : 1;
   const sorter = SORTERS[gallery.sort] || byName;
-  return models.filter((m) => (gallery.format === 'all' || m.extension === gallery.format) && (!q || foldText(m.name).includes(q))).sort((a, b) => sorter(a, b) * dir);
+  return models.filter((m) => (gallery.format === 'all' || m.extension === gallery.format) && (!q || m.folded.includes(q))).sort((a, b) => sorter(a, b) * dir);
 }
 
 function syncGalleryToolbar() {
@@ -1585,11 +1683,11 @@ function syncGalleryToolbar() {
   for (const ext of MODEL_EXTENSIONS) if (counts[ext]) chip(ext, ext.toUpperCase(), counts[ext]);
 }
 
-function updateGallerySummary(visible) {
+function updateGallerySummary(shown) {
   const total = models.reduce((s, m) => s + m.size, 0);
   const withPreview = models.filter(hasFreshThumb).length;
   const parts = [];
-  if (models.length) parts.push(visible.length === models.length ? `${models.length} models` : `${visible.length} of ${models.length} shown`);
+  if (models.length) parts.push(shown === models.length ? `${models.length} models` : `${shown} of ${models.length} shown`);
   if (models.length) parts.push(formatSize(total));
   if (models.length) parts.push(`${withPreview}/${models.length} previews`);
   $('#gallery-summary').textContent = parts.join(' · ');
@@ -1634,24 +1732,38 @@ function buildCard(m) {
   return card;
 }
 
+// Rebuilds the whole gallery. Skipped while the dialog is closed: openModels()
+// renders it afresh.
 function renderModelList() {
+  if ($('#models-modal').hidden) return;
   const listEl = $('#model-list');
   listEl.className = `model-list ${gallery.view === 'list' ? 'gallery-list' : 'gallery-grid'}`;
   listEl.innerHTML = '';
   syncGalleryToolbar();
   if (!models.length) {
     listEl.appendChild(el('div', 'list-empty', 'No models in ./data'));
-    updateGallerySummary([]);
+    updateGallerySummary(0);
     return;
   }
   const visible = visibleModels();
   if (!visible.length) {
     listEl.appendChild(el('div', 'list-empty', 'No models match the current search / filter.'));
-    updateGallerySummary(visible);
+    updateGallerySummary(0);
     return;
   }
-  for (const m of visible) listEl.append(buildCard(m));
-  updateGallerySummary(visible);
+  listEl.append(...visible.map(buildCard));
+  updateGallerySummary(visible.length);
+}
+
+// Redraw single cards (new preview, "Viewing" badge) without touching the rest.
+function refreshCards(...names) {
+  if ($('#models-modal').hidden) return;
+  const cards = [...document.querySelectorAll('#model-list .model-card')];
+  for (const card of cards) {
+    const m = names.includes(card.dataset.name) && models.find((x) => x.name === card.dataset.name);
+    if (m) card.replaceWith(buildCard(m));
+  }
+  updateGallerySummary(cards.length);
 }
 
 function wireGallery() {
@@ -1707,7 +1819,6 @@ function selectModel(model, { keepTransform = false } = {}) {
   // Reset model-specific transform; keep global lighting/environment settings.
   if (!keepTransform) resetModelTransform({ unplaceAR: true });
   refreshAllControls();
-  renderModelList();
   closeModels();
   loadModel(model);
 }
@@ -1745,8 +1856,14 @@ function setCurrentModelName(name) {
 // ===========================================================================
 const ar = {
   active: false,
-  hitTestSource: null,
+  hitTestSource: null, // from the middle of the view: phones, and headsets without a tracked pointer
   reticleVisible: false,
+  reticleOwner: null, // pointer the reticle belongs to (null: the view)
+  aim: null, // pointer used last; its ray moves the reticle
+  twoHands: null, // running two-handed gesture: { a, b, scaleMul, yaw } at its start
+  page: 'model', // what the panel shows: 'model' or 'light'
+  panel: null, // in-scene status and buttons, for browsers without DOM overlay
+  follower: new PanelFollower(),
   placed: false,
   yaw: 0,
   scaleMul: 1,
@@ -1755,19 +1872,26 @@ const ar = {
   placeQuat: new Quaternion(),
   prevA: false,
   prevB: false,
+  stickMoved: false,
   hudAt: 0,
   savedCamera: null, // desktop camera + orbit target, restored when AR ends
+  refit: false, // the model changed during AR: frame it instead
 };
+const AR_GROUND_SIZE = 5; // × model size
 const _yawQuat = new Quaternion();
 const _yAxis = new Vector3(0, 1, 0);
+const _p = new Vector3();
+const _q = new Quaternion();
 const _s = new Vector3();
+const _normal = new Vector3();
 
 function setupARButton() {
   const holder = $('#ar-button-holder');
   const arOverlay = $('#ar-overlay');
   const sessionInit = {
     requiredFeatures: ['hit-test'],
-    optionalFeatures: ['dom-overlay', 'light-estimation', 'local-floor'],
+    // Without 'hand-tracking' a browser may leave out hands as pointers altogether.
+    optionalFeatures: ['dom-overlay', 'light-estimation', 'local-floor', 'hand-tracking'],
     domOverlay: { root: arOverlay },
   };
   // Hand visibility over to ARButton, which toggles the inline display.
@@ -1776,6 +1900,7 @@ function setupARButton() {
   const btn = ARButton.createButton(renderer, sessionInit);
   holder.appendChild(btn);
 
+  arPointers.forEach(wirePointer);
   renderer.xr.addEventListener('sessionstart', onXRStart);
   renderer.xr.addEventListener('sessionend', onXREnd);
 
@@ -1797,20 +1922,24 @@ function onXRStart() {
   ar.reticleVisible = false;
   controls.enabled = false;
   // three overwrites the camera with the headset pose; keep the desktop view.
-  ar.savedCamera = { position: camera.position.clone(), quaternion: camera.quaternion.clone(), target: controls.target.clone() };
+  ar.savedCamera = { position: camera.position.clone(), quaternion: camera.quaternion.clone(), target: controls.target.clone(), near: camera.near, far: camera.far };
+  applyARClip();
 
-  // Quest-friendly rendering: fixed-foveation reduces peripheral shading cost;
-  // native framebuffer scale keeps the centered model crisp. Guarded because
-  // these APIs are only present on XR-capable renderers.
-  try {
-    renderer.xr.setFoveation?.(1.0);
-    renderer.xr.setFramebufferScaleFactor?.(1.0);
-  } catch {
-    /* ignore — non-XR renderer */
-  }
+  renderer.xr.setFoveation(1); // cheaper shading towards the edge of the view
   scene.background = null; // passthrough
   groundMesh.visible = false;
   modelContainer.visible = false; // hidden until placed
+  invalidateShadows();
+  if (!session.domOverlayState) {
+    if (!ar.panel) {
+      ar.panel = new ARPanel();
+      scene.add(ar.panel.object);
+    }
+    ar.follower.reset();
+    ar.panel.object.visible = true;
+    ar.page = 'model';
+    refreshARPanel();
+  }
 
   session
     .requestReferenceSpace('viewer')
@@ -1840,19 +1969,19 @@ function onXRStart() {
 
   session.addEventListener('select', onARSelect);
   applyARLighting();
-  updateARStatus(currentInner ? 'Aim + trigger to place · then thumbstick ↕ scale · ↔ rotate' : 'No model loaded — exit AR and pick a model first');
+  showARPrompt();
 }
 
 function onXREnd() {
   ar.active = false;
   controls.enabled = true;
   modelContainer.visible = true;
-  if (ar.hitTestSource) {
-    ar.hitTestSource.cancel?.();
-    ar.hitTestSource = null;
-  }
+  ar.placed = false;
+  cancelHitTest(ar.hitTestSource);
+  ar.hitTestSource = null;
   ar.lightProbe = null;
   reticle.visible = false;
+  if (ar.panel) ar.panel.object.visible = false;
   applyEnvironment(); // restore background from settings
   applyGround();
   applyTransform(); // restore desktop transform
@@ -1861,19 +1990,53 @@ function onXREnd() {
     camera.position.copy(ar.savedCamera.position);
     camera.quaternion.copy(ar.savedCamera.quaternion);
     controls.target.copy(ar.savedCamera.target);
+    camera.near = ar.savedCamera.near;
+    camera.far = ar.savedCamera.far;
+    camera.updateProjectionMatrix();
     ar.savedCamera = null;
     controls.update();
+  }
+  if (ar.refit) {
+    ar.refit = false;
+    fitCameraToObject(modelContainer);
   }
   invalidate();
 }
 
-function onARSelect() {
-  if (!ar.reticleVisible || !currentInner) return;
-  reticle.matrix.decompose(ar.placePos, ar.placeQuat, _s);
+function applyARClip() {
+  Object.assign(camera, arClipPlanes(modelRadius * modelContainer.scale.x));
+}
+
+// The browser drops hit-test sources with the session; cancelling one twice throws.
+function cancelHitTest(source) {
+  try {
+    source?.cancel();
+  } catch {
+    /* already gone */
+  }
+}
+
+function placeModel(position, quaternion) {
+  if (!currentInner) return;
+  ar.placePos.copy(position);
+  ar.placeQuat.copy(quaternion);
   ar.placed = true;
   modelContainer.visible = true;
   applyARPlacement();
-  updateARStatus('Placed · thumbstick ↕ scale · ↔ rotate · A/X reset · B/Y exit');
+  applyGround(); // shows the shadow on the real surface
+  showARPrompt();
+}
+
+function placeAtReticle() {
+  if (!ar.reticleVisible) return;
+  reticle.matrix.decompose(_p, _q, _s);
+  placeModel(_p, _q);
+}
+
+// A tap on a phone's screen (or a gaze click) places the model at the reticle.
+// Controllers and hands have a ray of their own: see "AR pointers".
+function onARSelect(e) {
+  if (e.inputSource.targetRayMode !== 'tracked-pointer') placeAtReticle();
 }
 
 function applyARPlacement() {
@@ -1886,6 +2049,7 @@ function applyARPlacement() {
 }
 
 function handleARAction(action) {
+  if (handleLightAction(action)) return;
   switch (action) {
     case 'scale-up':
       ar.scaleMul *= 1.25;
@@ -1910,7 +2074,117 @@ function handleARAction(action) {
   }
   ar.scaleMul = clamp(ar.scaleMul, AR_SCALE_MIN, AR_SCALE_MAX);
   if (ar.placed) applyARPlacement();
-  else updateARStatus('Select a surface first to place the model');
+  else updateARStatus('Place the model on a surface first');
+}
+
+// ---- Panel pages -------------------------------------------------------------
+function refreshARPanel() {
+  ar.panel?.setRows(ar.page === 'light' ? lightRows() : modelRows());
+}
+
+const modelRows = () => [
+  [
+    { id: 'scale-down', label: 'Smaller' },
+    { id: 'scale-up', label: 'Larger' },
+    { id: 'rotate', label: 'Turn' },
+    ...(anim.clips.length ? [{ id: 'anim', label: anim.playing ? 'Pause' : 'Play' }] : []),
+    { id: 'reset', label: 'Reset' },
+    { id: 'light', label: 'Light' },
+    { id: 'exit', label: 'Exit AR', danger: true },
+  ],
+];
+
+// The light page edits the same settings as the sidebar, so a change made in the
+// headset is saved and still there on the desktop.
+const INTENSITY_RANGES = { ambient: { max: 4, step: 0.05 }, key: { max: 10, step: 0.05 }, fill: { max: 6, step: 0.05 }, point: { max: 100, step: 1 } };
+const shadowShown = () => settings.shadow.enabled && settings.key.enabled && settings.ground.enabled && settings.ground.receive;
+
+function lightRows() {
+  const percent = (value, normal) => `${Math.round((value / normal) * 100)}%`;
+  const main = settings.key.enabled ? 'key' : 'ambient';
+  return [
+    ['default', ...Object.keys(LIGHTING_PRESETS)].map((key) => ({
+      id: `preset:${key}`,
+      label: key.charAt(0).toUpperCase() + key.slice(1),
+      active: settings.preset === key,
+    })),
+    [
+      { label: `Light ${percent(settings[main].intensity, DEFAULT_SETTINGS[main].intensity)}`, weight: 2 },
+      { id: 'light-down', label: '−' },
+      { id: 'light-up', label: '+' },
+      { label: `Surroundings ${percent(settings.env.envIntensity, DEFAULT_SETTINGS.env.envIntensity)}`, weight: 2.8 },
+      { id: 'env-down', label: '−' },
+      { id: 'env-up', label: '+' },
+    ],
+    [
+      { id: 'light-turn', label: 'Turn light' },
+      { id: 'shadow', label: `Shadow: ${shadowShown() ? 'on' : 'off'}`, active: shadowShown() },
+      { id: 'back', label: 'Back' },
+    ],
+  ];
+}
+
+/** Handles the light page's buttons; false for any other action. */
+function handleLightAction(action) {
+  const edit = (change, apply) => {
+    change();
+    asCustom(apply)();
+    refreshAllControls(); // sidebar and panel
+    saveSettings();
+  };
+  if (action.startsWith('preset:')) {
+    applyLightingPreset(action.slice(7));
+    return true;
+  }
+  switch (action) {
+    case 'light':
+      ar.page = 'light';
+      refreshARPanel();
+      updateARStatus('Light and surroundings');
+      return true;
+    case 'back':
+      ar.page = 'model';
+      refreshARPanel();
+      showARPrompt();
+      return true;
+    case 'light-down':
+    case 'light-up':
+      edit(() => {
+        for (const [name, range] of Object.entries(INTENSITY_RANGES)) settings[name].intensity = stepIntensity(settings[name].intensity, action === 'light-up', range);
+      }, applyLighting);
+      return true;
+    case 'env-down':
+    case 'env-up':
+      edit(() => {
+        settings.env.envIntensity = stepIntensity(settings.env.envIntensity, action === 'env-up', { max: 3, step: 0.05 });
+      }, applyEnvironment);
+      return true;
+    case 'light-turn': // an eighth of a turn, to match the shadow to the room's
+      edit(() => {
+        for (const light of [settings.key, settings.fill]) {
+          const { x, z } = light;
+          light.x = Number(((x + z) * Math.SQRT1_2).toFixed(2));
+          light.z = Number(((z - x) * Math.SQRT1_2).toFixed(2));
+        }
+      }, applyLighting);
+      return true;
+    case 'shadow':
+      edit(
+        () => {
+          const on = !shadowShown();
+          settings.shadow.enabled = on;
+          if (on) settings.key.enabled = settings.ground.enabled = settings.ground.receive = true;
+        },
+        () => {
+          applyLighting();
+          applyGround();
+          applyShadows();
+        }
+      );
+      return true;
+    default:
+      return false;
+  }
 }
 
 function applyARLighting() {
@@ -1930,8 +2204,194 @@ function applyLightEstimate(estimate) {
 }
 
 function updateARStatus(text) {
-  const s = $('#ar-status');
-  if (s) s.textContent = text;
+  $('#ar-status').textContent = text;
+  ar.panel?.set({ status: text });
+}
+
+const isHand = (source) => !!source.hand || !!source.profiles?.some((p) => p.includes('hand'));
+
+// What to do next, in the words of the input at hand.
+function showARPrompt() {
+  const tracked = arPointers.filter((p) => p.source);
+  let place = 'Aim the ring at a surface and tap to place the model';
+  let help = ['Use the buttons to scale and rotate'];
+  if (tracked.some((p) => !isHand(p.source))) {
+    place = 'Point at a surface and pull the trigger to place the model';
+    help = ['Hold trigger on the model: move · both triggers: scale, turn', 'Thumbstick ↕ scale ↔ turn · A/X reset · B/Y exit'];
+  } else if (tracked.length) {
+    place = 'Point at a surface and pinch to place the model';
+    help = ['Pinch the model and hold: move', 'Pinch with both hands: scale, turn'];
+  }
+  $('#ar-help').textContent = help.join(' · ');
+  ar.panel?.set({ help: help.join('\n') });
+  updateARStatus(!currentInner ? 'No model loaded — exit AR and pick a model first' : ar.placed ? 'Placed' : place);
+}
+
+// ---- AR pointers ------------------------------------------------------------
+// One entry per controller or hand. three poses `controller` (the pointing ray)
+// and `grip` (where it is held) and forwards the select events: the trigger, or
+// a pinch. What a press does depends on what the ray was on when it began:
+//   panel button      press it
+//   model             drag the model along its surface
+//   anything else     place the model at the reticle, on release
+// While both are pressed outside the panel, the model scales and turns instead.
+const beamGeometry = new BoxGeometry(0.004, 0.004, 1).translate(0, 0, -0.5);
+const beamMaterial = new MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, toneMapped: false });
+const arPointers = [0, 1].map((i) => ({
+  controller: renderer.xr.getController(i),
+  grip: renderer.xr.getControllerGrip(i),
+  beam: new Mesh(beamGeometry, beamMaterial),
+  source: null, // XRInputSource while connected
+  hitTest: null,
+  ray: new Ray(),
+  over: null, // { panel: true, distance, button } or { panel: false, distance } on the model
+  press: null, // { button, onPanel, drag, spot, used } while pressed
+}));
+
+function wirePointer(p) {
+  p.controller.add(p.beam);
+  scene.add(p.controller); // invisible until it is tracked in a session
+  p.controller.addEventListener('connected', (e) => connectPointer(p, e.data));
+  p.controller.addEventListener('disconnected', () => disconnectPointer(p));
+  p.controller.addEventListener('selectstart', () => pressPointer(p));
+  p.controller.addEventListener('select', () => clickPointer(p));
+  p.controller.addEventListener('selectend', () => releasePointer(p));
+}
+
+// May run before "sessionstart": three announces inputs as soon as they appear.
+function connectPointer(p, source) {
+  p.beam.visible = source.targetRayMode === 'tracked-pointer';
+  if (!p.beam.visible) return;
+  p.source = source;
+  renderer.xr
+    .getSession()
+    .requestHitTestSource?.({ space: source.targetRaySpace })
+    .then((hitTest) => {
+      if (p.source === source) p.hitTest = hitTest;
+      else cancelHitTest(hitTest);
+    })
+    .catch((e) => console.warn('hit-test along the controller ray unavailable:', e));
+  if (ar.active) showARPrompt();
+}
+
+function disconnectPointer(p) {
+  releasePointer(p);
+  cancelHitTest(p.hitTest);
+  p.source = p.hitTest = p.over = null;
+  if (ar.aim === p) ar.aim = null;
+  if (ar.active) showARPrompt();
+}
+
+function updatePointer(p) {
+  p.over = null;
+  if (!p.source || !p.controller.visible) return;
+  p.ray.origin.setFromMatrixPosition(p.controller.matrix);
+  p.ray.direction.set(0, 0, -1).transformDirection(p.controller.matrix);
+  const onPanel = ar.panel?.pick(p.ray);
+  if (onPanel) {
+    p.over = { panel: true, ...onPanel };
+  } else if (ar.placed) {
+    const distance = rayToModel(p.ray, modelContainer.matrixWorld, modelSize);
+    if (distance !== null) p.over = { panel: false, distance };
+  }
+}
+
+function pressPointer(p) {
+  if (!ar.active || !p.source) return;
+  updatePointer(p);
+  // A pinch jerks the ray, so the model goes where it pointed when the pinch began.
+  const aimed = ar.reticleVisible && ar.reticleOwner === p;
+  p.press = { onPanel: !!p.over?.panel, button: p.over?.button ?? null, drag: null, spot: aimed ? reticle.matrix.clone() : null, used: false };
+  ar.aim = p;
+  if (p.over && !p.over.panel) startDrag(p);
+  if (ar.placed && arPointers.every((q) => q.press && !q.press.onPanel)) startTwoHands();
+}
+
+function clickPointer(p) {
+  const { press } = p;
+  if (!press || press.used || press.drag) return;
+  if (press.onPanel) {
+    if (press.button) handleARAction(press.button);
+  } else if (press.spot) {
+    press.spot.decompose(_p, _q, _s);
+    placeModel(_p, _q);
+  } else if (!ar.reticleOwner || ar.reticleOwner === p) {
+    placeAtReticle();
+  }
+}
+
+function releasePointer(p) {
+  p.press = null;
+  if (ar.twoHands) showScale({ final: true });
+  ar.twoHands = null;
+}
+
+// Dragging slides the model over its surface under the ray. A ray that passes
+// above the horizon has no point there; the model then hangs on it at the
+// distance it was grabbed.
+function startDrag(p) {
+  const onSurface = !!rayToSurface(p.ray, ar.placePos, surfaceNormal(ar.placeQuat, _normal), _p);
+  const reach = p.over.distance;
+  if (!onSurface) p.ray.at(reach, _p);
+  p.press.drag = { onSurface, reach, offset: ar.placePos.clone().sub(_p) };
+}
+
+function dragModel(p) {
+  const { onSurface, reach, offset } = p.press.drag;
+  surfaceNormal(ar.placeQuat, _normal);
+  if (!onSurface) p.ray.at(reach, _p);
+  else if (!rayToSurface(p.ray, ar.placePos, _normal, _p)) return;
+  ar.placePos.add(_p.add(offset).sub(ar.placePos).projectOnPlane(_normal));
+  applyARPlacement();
+}
+
+const handPosition = (p) => (p.source.gripSpace ? p.grip : p.controller).position;
+
+function startTwoHands() {
+  for (const { press } of arPointers) {
+    press.used = true;
+    press.drag = null;
+  }
+  const [a, b] = arPointers.map((p) => handPosition(p).clone());
+  ar.twoHands = { a, b, scaleMul: ar.scaleMul, yaw: ar.yaw };
+}
+
+function updateTwoHands() {
+  if (!arPointers.every((p) => p.source && p.controller.visible)) return; // tracking lost for a moment
+  const { a, b, scaleMul, yaw } = ar.twoHands;
+  const change = twoHandChange(a, b, ...arPointers.map(handPosition), surfaceNormal(ar.placeQuat, _normal));
+  ar.scaleMul = clamp(scaleMul * change.scale, AR_SCALE_MIN, AR_SCALE_MAX);
+  ar.yaw = yaw + change.yaw;
+  applyARPlacement();
+  showScale();
+}
+
+function updateReticle(frame, refSpace) {
+  const live = arPointers.filter((p) => p.hitTest && p.controller.visible);
+  const p = live.find((q) => q === ar.aim) ?? live.find((q) => q.source.handedness === 'right') ?? live[0] ?? null;
+  const source = p ? p.hitTest : ar.hitTestSource;
+  const busy = !!ar.twoHands || !!p?.over || !!p?.press?.drag;
+  const pose = source && !busy ? frame.getHitTestResults(source)[0]?.getPose(refSpace) : null;
+  ar.reticleOwner = p;
+  ar.reticleVisible = reticle.visible = !!pose;
+  if (pose) reticle.matrix.fromArray(pose.transform.matrix);
+}
+
+const BEAM_LENGTH = 1.5; // when the ray ends nowhere
+function updateBeam(p) {
+  let length = p.over?.distance ?? BEAM_LENGTH;
+  if (ar.reticleVisible && ar.reticleOwner === p) length = _p.setFromMatrixPosition(reticle.matrix).distanceTo(p.ray.origin);
+  p.beam.scale.z = Math.max(length, 0.01);
+}
+
+function updatePanel(frame, refSpace, dt) {
+  const head = frame.getViewerPose(refSpace)?.transform;
+  if (!head) return;
+  _p.copy(head.position);
+  _q.copy(head.orientation);
+  const onPanel = arPointers.find((p) => p.over?.panel);
+  ar.panel.set({ hover: onPanel?.over.button ?? null });
+  ar.panel.update(ar.follower.update(_p, _q, dt, !!onPanel), _p);
 }
 
 // Deadzone + rates for controller-driven manipulation.
@@ -1950,6 +2410,12 @@ function arHud(text) {
   }
 }
 
+// `final` gets past the throttle, so the last value shown is the real one.
+function showScale({ final = false } = {}) {
+  if (final) ar.hudAt = 0;
+  arHud(`Scale ${Math.round(settings.transform.scale * ar.scaleMul * 100)}%`);
+}
+
 // Reliable manipulation on Quest: the WebXR controller Gamepad (thumbstick +
 // face buttons). This works even where the dom-overlay's own button taps do
 // not. Either hand's thumbstick scales (up/down) and rotates (left/right);
@@ -1964,7 +2430,7 @@ function pollARControllers(dt) {
     let bPressed = false;
     for (const src of session.inputSources) {
       const gp = src.gamepad;
-      if (!gp) continue;
+      if (!gp || isHand(src)) continue; // a hand's buttons are gestures, not A/B/X/Y
       const axes = gp.axes || [];
       const x = axes.length >= 4 ? axes[2] : axes[0] || 0; // xr-standard thumbstick
       const y = axes.length >= 4 ? axes[3] : axes[1] || 0;
@@ -1984,7 +2450,7 @@ function pollARControllers(dt) {
     ar.prevB = bPressed;
 
     if (!ar.placed) {
-      if ((ax || ay) && currentInner) arHud('Aim at a surface and pull the trigger to place first');
+      if ((ax || ay) && currentInner) arHud('Place the model on a surface first');
       return;
     }
     let changed = false;
@@ -1996,10 +2462,9 @@ function pollARControllers(dt) {
       ar.yaw += ax * AR_ROT_PER_SEC * dt;
       changed = true;
     }
-    if (changed) {
-      applyARPlacement();
-      arHud(`Scale ${Math.round(settings.transform.scale * ar.scaleMul * 100)}%  ·  up/down size · left/right rotate · A/X reset · B/Y exit`);
-    }
+    if (changed) applyARPlacement();
+    if (changed || ar.stickMoved) showScale({ final: !changed });
+    ar.stickMoved = changed;
   } catch {
     /* never let a controller quirk break the render loop */
   }
@@ -2007,19 +2472,13 @@ function pollARControllers(dt) {
 
 function updateAR(frame, dt) {
   const refSpace = renderer.xr.getReferenceSpace();
-  if (ar.hitTestSource && refSpace) {
-    const results = frame.getHitTestResults(ar.hitTestSource);
-    if (results.length > 0) {
-      const pose = results[0].getPose(refSpace);
-      if (pose) {
-        reticle.visible = true;
-        ar.reticleVisible = true;
-        reticle.matrix.fromArray(pose.transform.matrix);
-      }
-    } else {
-      reticle.visible = false;
-      ar.reticleVisible = false;
-    }
+  if (refSpace) {
+    if (ar.panel?.object.visible) updatePanel(frame, refSpace, dt);
+    arPointers.forEach(updatePointer);
+    if (ar.twoHands) updateTwoHands();
+    else for (const p of arPointers) if (p.press?.drag && p.controller.visible) dragModel(p);
+    updateReticle(frame, refSpace);
+    arPointers.forEach(updateBeam);
   }
   if (ar.lightProbe && settings.ar.lighting === 'auto' && frame.getLightEstimate) {
     try {
@@ -2066,8 +2525,8 @@ function render(time, frame) {
     renderer.render(scene, camera);
     return;
   }
-  if (resizeToDisplay()) invalidate();
-  if (controls.update()) invalidate(2); // true while dragging or while damping is still settling
+  if (resizeToDisplay()) invalidateView();
+  if (controls.update()) invalidateView(2); // true while dragging or while damping is still settling
   if (framesToRender <= 0) return;
   framesToRender--;
   renderer.render(scene, camera);
@@ -2092,23 +2551,23 @@ renderer.domElement.addEventListener('webglcontextrestored', () => {
   if (oldEnv) oldEnv.dispose();
   _shadowsWereEnabled = null; // force shader/shadow-map refresh on the new context
   applyShadows();
-  applyPerformance(); // re-create the drawing buffer at the right size / pixel ratio
+  applyPerformance({ force: true }); // re-create the drawing buffer at the right size / pixel ratio
   invalidate(3);
 });
 
 // OrbitControls applies wheel-zoom and keyboard pans inside its own handlers
 // (it calls update() itself), so the loop's update() sees nothing — the
 // controls' `change` event is the reliable "camera moved" signal.
-controls.addEventListener('change', () => invalidate(2));
+controls.addEventListener('change', () => invalidateView(2));
 
 // The render loop is the source of truth; these just nudge an immediate
 // correction so a rapid drag-resize or a tab switch doesn't show stale pixels.
 window.addEventListener('resize', () => applyPerformance()); // also re-applies the pixel-ratio cap after a devicePixelRatio change
 document.addEventListener('visibilitychange', () => {
   _lastFrameTime = 0; // don't count the hidden time as one frame
-  invalidate();
+  invalidateView();
 });
-window.addEventListener('focus', () => invalidate());
+window.addEventListener('focus', () => invalidateView());
 
 // ===========================================================================
 // Chrome wiring (model modal, mobile settings drawer, shortcuts, drag & drop)
@@ -2228,10 +2687,10 @@ wireChrome();
 setupARButton();
 applyAll();
 showEmpty('Loading model list…', 'Hang on a moment.');
-loadAllThumbs(thumbs).finally(() => fetchModels({ autoload: true })); // previews first so cards render with images
+loadAllThumbs(thumbs).finally(() => fetchModels({ autoload: true, request: firstModelList })); // previews first so cards render with images
 
 // Debug hook for development and automated checks only (dev server or ?debug).
-if (import.meta.env?.DEV || new URLSearchParams(location.search).has('debug')) {
+if (DEBUG) {
   window.__viewer = {
     scene,
     camera,
@@ -2243,6 +2702,10 @@ if (import.meta.env?.DEV || new URLSearchParams(location.search).has('debug')) {
     loadModel,
     loadLocalFile,
     generateAllPreviews,
+    ar,
+    arPointers,
+    modelContainer,
+    groundMesh,
     get models() {
       return models;
     },

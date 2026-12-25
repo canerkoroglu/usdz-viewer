@@ -29,14 +29,15 @@ export async function loadAllThumbs(target) {
   if (!db) return;
   await new Promise((resolve) => {
     try {
-      const req = db.transaction(STORE, 'readonly').objectStore(STORE).openCursor();
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return resolve();
-        target.set(cursor.key, cursor.value);
-        cursor.continue();
+      // Two bulk reads instead of a cursor, which costs a round trip per entry.
+      const tx = db.transaction(STORE, 'readonly');
+      const keys = tx.objectStore(STORE).getAllKeys();
+      const values = tx.objectStore(STORE).getAll();
+      tx.oncomplete = () => {
+        keys.result.forEach((key, i) => target.set(key, values.result[i])); // both in key order
+        resolve();
       };
-      req.onerror = () => resolve();
+      tx.onerror = tx.onabort = () => resolve();
     } catch {
       resolve();
     }

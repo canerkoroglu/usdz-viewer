@@ -73,6 +73,13 @@ export const CSP_DIRECTIVES = {
   manifestSrc: ["'self'"],
 };
 
+// Build output that exists in compressed copies, best encoding first.
+const COMPRESSED_ASSET = /^\/assets\/[\w-][\w.-]*\.(?:js|css)$/;
+const PRECOMPRESSED = [
+  { encoding: 'br', suffix: '.br' },
+  { encoding: 'gzip', suffix: '.gz' },
+];
+
 // ---- Shared-password gate (only when APP_PASSWORD is set) ------------------
 
 export const SESSION_COOKIE = 'usdz_session';
@@ -224,6 +231,19 @@ async function realModelFile(realRoot, candidate) {
   }
 }
 
+/**
+ * Stats of a directory entry that is a model, or null. Most entries are plain
+ * files: they cannot lead out of the directory, so one lstat replaces resolving
+ * the real path (file calls are slow on Docker bind mounts, and a listing makes
+ * them for every file). lstat never follows a link that took the file's place.
+ */
+async function statEntry(realRoot, entry) {
+  const candidate = path.join(realRoot, entry.name);
+  if (!entry.isFile()) return (await realModelFile(realRoot, candidate))?.stat ?? null;
+  const stat = await fsp.lstat(candidate).catch(() => null);
+  return stat?.isFile() ? stat : null;
+}
+
 /** Real path of the data directory, or null if it does not exist. */
 async function realDataRoot(root) {
   try {
@@ -233,6 +253,10 @@ async function realDataRoot(root) {
     throw err;
   }
 }
+
+// Natural, case-insensitive file name order. One shared collator:
+// localeCompare() with options builds a new one for every comparison.
+const nameOrder = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
 /** Catalogue metadata for one model file. */
 function describeModel(name, stat) {
@@ -452,14 +476,14 @@ export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMi
         return res.status(200).json({ models: [], count: 0, warning: 'data directory not found' });
       }
 
-      const names = (await fsp.readdir(root)).filter(isModelName);
-      const truncated = names.length > MAX_MODELS;
-      const files = await Promise.all(names.slice(0, MAX_MODELS).map((name) => realModelFile(realRoot, path.join(root, name))));
-      const models = names
-        .slice(0, MAX_MODELS)
-        .map((name, i) => files[i] && describeModel(name, files[i].stat))
+      const entries = (await fsp.readdir(realRoot, { withFileTypes: true })).filter((entry) => isModelName(entry.name));
+      const truncated = entries.length > MAX_MODELS;
+      const listed = entries.slice(0, MAX_MODELS);
+      const stats = await Promise.all(listed.map((entry) => statEntry(realRoot, entry)));
+      const models = listed
+        .map((entry, i) => stats[i] && describeModel(entry.name, stats[i]))
         .filter(Boolean)
-        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }));
+        .sort((a, b) => nameOrder.compare(a.name, b.name));
 
       const body = { models, count: models.length };
       if (truncated) body.warning = `only the first ${MAX_MODELS} files are listed`;
@@ -508,6 +532,28 @@ export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMi
 
   // Anything else under /models (nested paths, bare /models) gets a JSON 404 too.
   app.use('/models', (_req, res) => sendJsonError(res, 404, 'Not found'));
+
+  // Hashed bundles have ready-made .br / .gz copies next to them (see
+  // vite.config.js): answer with the best one the client accepts. The name
+  // pattern admits single files in assets/ only.
+  app.use(async (req, res, next) => {
+    if ((req.method !== 'GET' && req.method !== 'HEAD') || !COMPRESSED_ASSET.test(req.path)) return next();
+    res.vary('Accept-Encoding');
+    for (const { encoding, suffix } of PRECOMPRESSED) {
+      if (!req.acceptsEncodings(encoding)) continue;
+      const file = path.join(distDir, `${req.path}${suffix}`);
+      const found = await fsp.access(file).then(
+        () => true,
+        () => false // built without copies (e.g. `npm run build:watch`)
+      );
+      if (!found) continue;
+      res.setHeader('Content-Encoding', encoding);
+      res.type(path.extname(req.path));
+      req.url = req.url.replace(req.path, `${req.path}${suffix}`);
+      break;
+    }
+    next();
+  });
 
   // Static frontend (built by Vite). Served after the API routes so it never
   // shadows them. index.html is returned for "/".

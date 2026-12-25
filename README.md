@@ -7,8 +7,9 @@ no database, no user accounts — just one shared password at the door.
 - Drop model files in `./data` — they are served **read-only**, never copied or modified.
 - Desktop: orbit / zoom / pan, animation playback, full viewer-side lighting, shadows,
   environment and transform controls, model statistics.
-- Quest: **Start AR** → passthrough → aim + **trigger** to place → **controller thumbstick to scale (↕) and rotate (↔), A/X to reset, B/Y to exit**.
-  Placement is true real-world scale (USD units are applied). The controllers drive everything because Quest's dom-overlay button taps are unreliable.
+- Quest: **Start AR** → passthrough → point a controller or a hand at a surface and **trigger / pinch** to place.
+  Placement is true real-world scale (USD units are applied). A panel floating beside you shows what to do and has
+  buttons for size, lighting and exit. See [AR controls](#ar-controls).
 - Model gallery with preview thumbnails, sorting, format filters and search.
 - Deep-link to any model — the URL reflects the current model (`/?model=chair.usdz`).
 
@@ -128,6 +129,20 @@ All settings (lighting presets, lights, shadows, environment, ground, transform,
 persist in `localStorage`; **Reset all** restores the Quest-friendly defaults. The *Model info* section
 shows dimensions (m / cm), mesh, triangle, material, texture and animation counts for the loaded file.
 
+### AR controls
+
+| Action | Controller | Hands |
+|---|---|---|
+| Place the model | Point at a surface, pull the trigger | Point at a surface, pinch |
+| Move it | Hold the trigger on the model and point elsewhere | Pinch the model and hold |
+| Scale and turn | Both triggers, or the thumbstick (↕ scale, ↔ turn) | Pinch with both hands |
+| Reset / exit | A or X / B or Y, or the panel | Panel |
+| Light and surroundings | Panel → *Light*: presets, brightness, light direction, shadow | same |
+
+Changes made on the panel's *Light* page are the sidebar's settings: they are saved and stay after AR ends.
+The first start may ask for permission to use hand tracking; the controllers work without it. On a phone, tap
+to place the model and use the on-screen buttons.
+
 ## Development & tests
 
 ```bash
@@ -160,20 +175,26 @@ docker-compose.yml      service, read-only data + root fs, dropped capabilities,
 docker-compose.dev.yml  opt-in dev overlay: mounts dist/ + server.js, `node --watch`
 server.js               Express 5 — API, traversal-safe streaming, CSP/headers, rate limits
 SECURITY.md             threat model, controls and how to report issues
+docs/ARCHITECTURE.md    how it all works: load pipeline, rendering, baking, performance notes
 test/server.test.js     HTTP, path-safety, headers, symlink and rate-limit tests
 test/utils.test.js      unit tests for the pure frontend helpers
 test/usd.test.js        unit tests for USD parsing / variants / binding strength
+test/mtlx.test.js       unit tests for the MaterialX graph evaluator
+test/arinput.test.js    unit tests for the AR pointing maths and panel layout
 index.html              Vite entry (must stay at the project root)
 src/main.js             three.js scene, settings UI, animation, gallery, WebXR AR (app wiring)
 src/config.js           defaults, presets, option tables, storage keys
 src/usd.js              USD/USDA/USDC/USDZ parsing, variant enumeration, material-binding strength
-src/mtlx.js             MaterialX graph baker (recolour variants, RealityKit approximations)
+src/mtlx.js             MaterialX baker: finds driven inputs, decodes images, makes textures
+src/mtlxgraph.js        MaterialX graph compiler and evaluator (recolour variants, RealityKit approximations)
+src/arinput.js          AR pointing and gesture maths: picking, dragging, two-handed scaling, clip planes
+src/arpanel.js          the panel shown inside an AR session (canvas texture + hit areas)
 src/utils.js            pure helpers (formatting, matching, deep merge)
 src/storage.js          safe localStorage JSON helpers
 src/thumbstore.js       IndexedDB persistence for gallery previews
 src/dom.js              tiny DOM helpers
 src/style.css           dark, responsive UI (sidebar on desktop, bottom sheet on phones)
-vite.config.js          build + dev-server config (dev proxy to the backend)
+vite.config.js          build (chunks, .br/.gz copies) + dev-server config (dev proxy to the backend)
 ```
 
 ## Known limitations
