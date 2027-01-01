@@ -31,6 +31,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -274,23 +275,26 @@ function describeModel(name, stat) {
 
 const sendJsonError = (res, status, error) => res.status(status).json({ error });
 
-const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
+const scrypt = promisify(crypto.scrypt);
+const SESSION_SALT = 'usdz-viewer/session/v1';
+const SESSION_KEY_BYTES = 32;
 
 /**
  * Stateless sessions for one shared password. A token is `<expiry>.<mac>`:
  * nothing is stored server-side, so restarts keep devices signed in, and the
  * MAC key is derived from the password, so changing APP_PASSWORD signs every
- * device out. scrypt makes a leaked cookie useless for guessing the password.
+ * device out. Someone holding a leaked cookie can test password guesses
+ * against it offline; scrypt makes each guess expensive, but only a long
+ * password makes guessing hopeless.
  */
 export function createSessionAuth(password, maxAgeMs) {
   if (typeof password !== 'string' || password === '') throw new Error('createSessionAuth() requires a password');
-  const key = crypto.scryptSync(password, 'usdz-viewer/session/v1', 32);
-  const passwordDigest = sha256(password);
+  const key = crypto.scryptSync(password, SESSION_SALT, SESSION_KEY_BYTES);
   const mac = (data) => crypto.createHmac('sha256', key).update(data).digest('base64url');
   return {
-    /** Constant-time comparison (both sides hashed to equal length first). */
-    checkPassword(candidate) {
-      return typeof candidate === 'string' && crypto.timingSafeEqual(sha256(candidate), passwordDigest);
+    /** Derives the candidate's key off the main thread, then compares in constant time. */
+    async checkPassword(candidate) {
+      return typeof candidate === 'string' && crypto.timingSafeEqual(await scrypt(candidate, SESSION_SALT, SESSION_KEY_BYTES), key);
     },
     issue(now = Date.now()) {
       const expires = (now + maxAgeMs).toString(36);
@@ -430,9 +434,9 @@ export function createApp({ dataDir, distDir, trustProxy = false, rateLimitPerMi
       sendLoginPage(res, 200, next);
     });
 
-    app.post('/login', express.urlencoded({ extended: false, limit: '2kb', parameterLimit: 10 }), loginLimiter, (req, res) => {
+    app.post('/login', express.urlencoded({ extended: false, limit: '2kb', parameterLimit: 10 }), loginLimiter, async (req, res) => {
       const next = safeNextPath(req.body?.next);
-      if (!auth.checkPassword(req.body?.password)) return sendLoginPage(res, 401, next, 'Wrong password.');
+      if (!(await auth.checkPassword(req.body?.password))) return sendLoginPage(res, 401, next, 'Wrong password.');
       res.cookie(SESSION_COOKIE, auth.issue(), { ...cookieOptions(req), maxAge: sessionDays * DAY_MS });
       redirect(res, next);
     });

@@ -465,9 +465,9 @@ describe('session tokens', () => {
     }
     assert.equal(createSessionAuth('another password', 60_000).verify(token), false, 'changing the password signs everyone out');
   });
-  it('compares passwords exactly', () => {
-    assert.equal(auth.checkPassword('correct horse'), true);
-    for (const bad of ['correct horse ', 'Correct horse', '', undefined, ['correct horse']]) assert.equal(auth.checkPassword(bad), false);
+  it('compares passwords exactly', async () => {
+    assert.equal(await auth.checkPassword('correct horse'), true);
+    for (const bad of ['correct horse ', 'Correct horse', '', undefined, ['correct horse']]) assert.equal(await auth.checkPassword(bad), false);
   });
 });
 
