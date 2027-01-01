@@ -102,16 +102,20 @@ See [SECURITY.md](SECURITY.md) for the full security model.
 
 ## Deploying with `deploy.sh`
 
-On a server with a git checkout, this pulls `main`, builds the image there and restarts the viewer:
+On a server with a git checkout, this takes the latest `main` from GitHub, builds the image there and
+restarts the viewer:
 
 ```bash
 ./deploy.sh
 ```
 
 It waits until the container reports healthy, and prints the last log lines if it does not. It needs
-`.env` with `APP_PASSWORD` (and `TRUST_PROXY`, see below) and the `proxy` network. If the pull or the
-build fails, the running container is left as it is. Keep host-specific settings in `.env` or
-`docker-compose.override.yml` (both git-ignored): edits to `docker-compose.yml` itself block `git pull`.
+`.env` with `APP_PASSWORD` (and `TRUST_PROXY`, see below) and the `proxy` network. If the fetch or the
+build fails, the running container is left as it is.
+
+**Run it on servers only, not in a checkout you develop in:** it overwrites edits to tracked files and
+drops unpushed commits (`git reset --hard origin/main`). Untracked and git-ignored files stay, so keep
+host-specific settings in `.env` or `docker-compose.override.yml`.
 
 ## Deploying the prebuilt image (e.g. the Windows Docker host)
 
@@ -231,7 +235,7 @@ Dependabot keeps npm packages, GitHub Actions (SHA-pinned) and the base image cu
 Dockerfile              multi-stage build (pinned node:26-alpine), non-root, no npm at runtime
 docker-compose.yml      service on the external `proxy` network (no host port), read-only data + root fs, dropped capabilities, healthcheck
 docker-compose.dev.yml  opt-in dev overlay: mounts dist/ + server.js, `node --watch`
-deploy.sh               server-side update: git pull, image build, restart, health wait
+deploy.sh               server-side update: reset to origin/main, image build, restart, health wait
 server.js               Express 5 — API, traversal-safe streaming, CSP/headers, rate limits
 SECURITY.md             threat model, controls and how to report issues
 docs/ARCHITECTURE.md    how it all works: load pipeline, rendering, baking, performance notes
